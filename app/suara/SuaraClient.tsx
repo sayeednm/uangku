@@ -71,9 +71,20 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
   const [micSupported, setMicSupported] = useState(true)
   // Live input level (0..1) driving the equalizer while recording.
   const [level, setLevel] = useState(0)
-  const [stage, setStage] = useState<Stage>('idle')
+  const [stage, setStageState] = useState<Stage>('idle')
+  // Mirrors `stage` synchronously. The capture callbacks read it, and React
+  // state is stale inside them: two fast taps used to both see 'idle' and
+  // start two recorders, which is how one utterance became two entries.
+  const stageRef = useRef<Stage>('idle')
+  const setStage = useCallback((next: Stage | ((prev: Stage) => Stage)) => {
+    const value = typeof next === 'function' ? next(stageRef.current) : next
+    stageRef.current = value
+    setStageState(value)
+  }, [])
   const [transcript, setTranscript] = useState('')
   const [voiceError, setVoiceError] = useState<string | null>(null)
+  // Technical reason behind `voiceError` (HTTP status / DOMException name).
+  const [errorDetail, setErrorDetail] = useState<string | null>(null)
 
   // Auto-save mode (persisted): parsed result is saved directly, no editing.
   // AUTO-SAVE is the default — the point of the voice flow is capture-and-go;
@@ -105,6 +116,9 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
   // Each recording session gets an id so a late stop/callback from a previous
   // session can never submit stale audio into the current one.
   const sessionRef = useRef(0)
+  // Session whose clip already went to the transcriber — guards against the
+  // browser firing `stop` twice for one recording.
+  const submittedRef = useRef(0)
 
   // Validate support + restore auto-save setting once on mount
   useEffect(() => {
@@ -125,6 +139,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       return next
     })
     setVoiceError(null)
+    setErrorDetail(null)
   }
 
   const categories = txType === 'income' ? incomeCategories : expenseCategories
@@ -154,6 +169,8 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       category_id: catMatch?.id ?? fallbackCat.id,
       transaction_date: todayISO(),
       description: parsed.description || undefined,
+      // A retry of the same capture must land on the row already written.
+      dedupe: true,
     })
 
     if (error) {
@@ -178,7 +195,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     })
     setTranscript('')
     setStage('idle')
-  }, [accounts, incomeCategories, expenseCategories])
+  }, [accounts, incomeCategories, expenseCategories, setStage])
 
   // ── Parse pipeline ─────────────────────────────────────────────────────────
 
@@ -195,7 +212,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     setDate(todayISO())
     setCategoryId(catMatch?.id ?? list[0]?.id ?? '')
     setStage('review')
-  }, [incomeCategories, expenseCategories])
+  }, [incomeCategories, expenseCategories, setStage])
 
   const runParse = useCallback(async (rawText: string) => {
     const text = rawText.trim()
@@ -207,6 +224,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
 
     setTranscript(text)
     setVoiceError(null)
+    setErrorDetail(null)
     setLastSaved(null)
     setStage('processing')
 
@@ -278,7 +296,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       )
       setStage('idle')
     }
-  }, [autoSave, autoSaveParsed, showReview])
+  }, [autoSave, autoSaveParsed, showReview, setStage])
 
   // ── Microphone capture (real audio) ────────────────────────────────────────
   //
@@ -336,6 +354,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
 
     setStage('processing')
     setVoiceError(null)
+    setErrorDetail(null)
 
     try {
       const ext = mimeType.includes('mp4') || mimeType.includes('aac')
@@ -375,6 +394,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
             ? data.error
             : 'Gagal mengenali suara. Coba lagi atau ketik manual di bawah.'
         )
+        setErrorDetail(`HTTP ${res.status}`)
         setStage('idle')
         return
       }
@@ -395,9 +415,10 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
           ? 'Transkripsi terlalu lama. Periksa koneksi lalu coba lagi.'
           : 'Gagal mengirim rekaman. Periksa koneksi lalu coba lagi.'
       )
+      setErrorDetail(err instanceof Error ? `${err.name}: ${err.message}` : String(err))
       setStage('idle')
     }
-  }, [runParse])
+  }, [runParse, setStage])
 
   // Stop the recorder; `onstop` assembles the blob and uploads it.
   const stopRecording = useCallback(() => {
@@ -411,10 +432,12 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       }
       return
     }
-    // Nothing was recording — make sure the mic is released.
+    // Nothing was recording yet. Cancelling the session also stops a start that
+    // is still waiting on the permission prompt from opening the mic later on.
+    sessionRef.current += 1
     releaseAudio()
     setStage(prev => (prev === 'listening' ? 'idle' : prev))
-  }, [clearSilenceTimer, releaseAudio])
+  }, [clearSilenceTimer, releaseAudio, setStage])
 
   // Live input level + silence detection, straight from the mic stream.
   const startLevelMonitor = useCallback((stream: MediaStream, session: number) => {
@@ -475,17 +498,24 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
   }, [stopRecording])
 
   const startListening = useCallback(async () => {
-    if (stage === 'listening' || stage === 'processing' || stage === 'saving') return
+    const current = stageRef.current
+    if (current === 'listening' || current === 'processing' || current === 'saving') return
 
     // Browsers only expose the microphone on HTTPS (or localhost). Over plain
     // http on a LAN IP every capture request is blocked.
     if (!window.isSecureContext) {
       setVoiceError('Mikrofon hanya bisa dipakai lewat HTTPS atau localhost. Buka lewat alamat https.')
+      setErrorDetail('window.isSecureContext = false')
       setStage('idle')
       return
     }
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
       setVoiceError('Browser ini belum mendukung rekam suara. Ketik manual di bawah.')
+      setErrorDetail(
+        !navigator.mediaDevices?.getUserMedia
+          ? 'navigator.mediaDevices.getUserMedia tidak tersedia'
+          : 'MediaRecorder tidak tersedia'
+      )
       setStage('idle')
       return
     }
@@ -495,6 +525,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     releaseAudio()
     const session = ++sessionRef.current
     setVoiceError(null)
+    setErrorDetail(null)
     setLastSaved(null)
     setTranscript('')
     setStage('listening')
@@ -514,6 +545,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
             ? 'Mikrofon tidak ditemukan di perangkat ini. Coba ketik manual di bawah.'
             : 'Tidak bisa membuka mikrofon. Tutup aplikasi lain yang memakainya lalu coba lagi.'
       )
+      setErrorDetail(err instanceof Error ? `${err.name}: ${err.message}` : String(err))
       setStage('idle')
       return
     }
@@ -533,6 +565,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       stream.getTracks().forEach(track => track.stop())
       streamRef.current = null
       setVoiceError('Tidak bisa merekam di perangkat ini. Coba ketik manual di bawah.')
+      setErrorDetail(`MediaRecorder gagal dibuat (${mimeType || 'default'})`)
       setStage('idle')
       return
     }
@@ -549,6 +582,10 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       recorderRef.current = null
       releaseAudio()
       if (sessionRef.current !== session) return
+      // One clip is transcribed and saved once, even if the browser reports
+      // the end of the recording twice.
+      if (submittedRef.current === session) return
+      submittedRef.current = session
       void transcribeAndSave(blob, type)
     }
 
@@ -570,7 +607,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     maxTimerRef.current = setTimeout(() => {
       if (sessionRef.current === session) stopRecording()
     }, MAX_RECORD_MS)
-  }, [releaseAudio, stage, startLevelMonitor, stopRecording, transcribeAndSave])
+  }, [releaseAudio, setStage, startLevelMonitor, stopRecording, transcribeAndSave])
 
   // Cleanup on unmount. The setup re-arms `mountedRef`, because React
   // StrictMode runs setup → cleanup → setup in development and a ref stuck at
@@ -800,7 +837,12 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
               <svg className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
                 <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
               </svg>
-              <p className="text-sm text-red-600 dark:text-red-400">{voiceError}</p>
+              <div className="min-w-0">
+                <p className="text-sm text-red-600 dark:text-red-400">{voiceError}</p>
+                {errorDetail && (
+                  <p className="mt-1 text-[11px] text-red-500/70 break-words">{errorDetail}</p>
+                )}
+              </div>
             </div>
           )}
 

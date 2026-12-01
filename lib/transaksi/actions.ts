@@ -4,10 +4,14 @@ import { revalidatePath } from 'next/cache'
 import { redirect } from 'next/navigation'
 import {
   createTransaction,
+  findRecentDuplicateTransaction,
   updateTransaction,
   deleteTransaction,
   type CreateTransactionInput,
 } from './queries'
+
+// A quick save retried within this window is the same record, not a new one.
+const DUPLICATE_WINDOW_MS = 2 * 60 * 1000
 
 function parseAmount(raw: string | null): number {
   if (!raw) return 0
@@ -115,22 +119,36 @@ export async function quickSaveTransactionAction(input: {
   category_id: string
   transaction_date: string
   description?: string
-}): Promise<{ error?: string }> {
+  /** Collapse a retry of the same capture into the row already written. */
+  dedupe?: boolean
+}): Promise<{ error?: string; duplicate?: boolean }> {
   if (input.type !== 'income' && input.type !== 'expense') return { error: 'Jenis transaksi tidak valid' }
   if (!Number.isFinite(input.amount) || input.amount <= 0) return { error: 'Nominal harus lebih dari 0' }
   if (!input.account_id) return { error: 'Rekening wajib dipilih' }
   if (!input.category_id) return { error: 'Kategori wajib dipilih' }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(input.transaction_date)) return { error: 'Tanggal tidak valid' }
 
+  const record = {
+    type: input.type,
+    amount: Math.round(input.amount),
+    account_id: input.account_id,
+    category_id: input.category_id,
+    transaction_date: input.transaction_date,
+    description: input.description?.trim() || undefined,
+  }
+
   try {
-    await createTransaction({
-      type: input.type,
-      amount: Math.round(input.amount),
-      account_id: input.account_id,
-      category_id: input.category_id,
-      transaction_date: input.transaction_date,
-      description: input.description?.trim() || undefined,
-    })
+    // The client retries when the response is lost on a bad connection — that
+    // retry must not turn one spoken transaction into two rows.
+    if (input.dedupe) {
+      const duplicate = await findRecentDuplicateTransaction(
+        record,
+        new Date(Date.now() - DUPLICATE_WINDOW_MS).toISOString(),
+      )
+      if (duplicate) return { duplicate: true }
+    }
+
+    await createTransaction(record)
   } catch (e) {
     return { error: e instanceof Error ? e.message : 'Gagal menyimpan transaksi' }
   }

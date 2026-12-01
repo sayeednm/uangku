@@ -134,6 +134,42 @@ export async function createTransaction(input: CreateTransactionInput): Promise<
   return data
 }
 
+/**
+ * Look for a transaction written moments ago with the exact same payload.
+ *
+ * Quick saves (voice capture, receipt scan) run over phone connections that
+ * routinely drop the response *after* the insert has already committed. The
+ * client retries in that case, so the retry must resolve to the row that
+ * already exists instead of writing a second one.
+ */
+export async function findRecentDuplicateTransaction(
+  input: Pick<
+    CreateTransactionInput,
+    'type' | 'amount' | 'account_id' | 'category_id' | 'transaction_date' | 'description'
+  >,
+  sinceISO: string,
+): Promise<{ id: string } | null> {
+  const supabase = await createClient()
+
+  let query = supabase
+    .from('transactions')
+    .select('id')
+    .eq('type', input.type)
+    .eq('amount', input.amount)
+    .eq('account_id', input.account_id)
+    .eq('category_id', input.category_id)
+    .eq('transaction_date', input.transaction_date)
+    .gte('created_at', sinceISO)
+    .limit(1)
+
+  const description = input.description?.trim()
+  query = description ? query.eq('description', description) : query.is('description', null)
+
+  const { data, error } = await query.maybeSingle()
+  if (error) throw error
+  return data ?? null
+}
+
 export interface UpdateTransactionInput {
   type?: TransactionType
   amount?: number
