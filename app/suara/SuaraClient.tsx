@@ -62,8 +62,15 @@ const ERROR_MESSAGES: Record<string, string> = {
   'no-speech': 'Tidak ada suara terdeteksi. Bicara lebih dekat ke mikrofon lalu coba lagi.',
   'audio-capture': 'Mikrofon tidak tersedia di perangkat ini. Coba ketik manual di bawah.',
   network: 'Koneksi bermasalah. Periksa internet lalu coba lagi.',
+  'language-not-supported': 'Bahasa Indonesia belum didukung pengenal suara di perangkat ini. Coba ketik manual.',
+  'bad-grammar': 'Pengenal suara di perangkat ini bermasalah. Coba lagi.',
   aborted: 'Dibatalkan.',
 }
+
+// Android/Chrome speech services vary: id-ID is the right locale, but some
+// builds only register the generic `id`. The first failure triggers a retry.
+const PRIMARY_LANG = 'id-ID'
+const FALLBACK_LANG = 'id'
 
 const AUTOSAVE_KEY = 'suara-autosave'
 
@@ -292,6 +299,9 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
   // ── Speech recognition ─────────────────────────────────────────────────────
 
   const mountedRef = useRef(true)
+  // Latest startListening, so the locale-retry path can re-enter it without
+  // adding a circular dependency to the callback.
+  const startRef = useRef<(lang?: string) => void>(() => {})
 
   const clearSilenceTimer = useCallback(() => {
     if (silenceTimerRef.current) {
@@ -326,7 +336,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     void runParse(text)
   }, [runParse])
 
-  const startListening = useCallback(() => {
+  const startListening = useCallback((lang: string = PRIMARY_LANG) => {
     if (stage === 'listening' || stage === 'processing' || stage === 'saving') return
 
     const w = window as unknown as {
@@ -334,6 +344,20 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       webkitSpeechRecognition?: SpeechRecognitionCtor
     }
     const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition
+
+    if (!Ctor) {
+      setVoiceError('Browser ini belum mendukung rekam suara. Ketik manual di bawah.')
+      setStage('idle')
+      return
+    }
+
+    // Browsers only expose the microphone on HTTPS (or localhost). Opening the
+    // app over plain http on a LAN IP silently blocks every start() call.
+    if (!window.isSecureContext) {
+      setVoiceError('Mikrofon hanya bisa dipakai lewat HTTPS atau localhost. Buka lewat alamat https.')
+      setStage('idle')
+      return
+    }
 
     stopListening()
     setVoiceError(null)
@@ -344,12 +368,20 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     setStage('listening')
 
     const session = ++sessionRef.current
-    const recognition = new Ctor!()
+    let recognition: SpeechRecognitionLike
+    try {
+      recognition = new Ctor()
+    } catch {
+      setVoiceError('Tidak bisa memulai mikrofon. Coba lagi.')
+      setStage('idle')
+      return
+    }
     recognitionRef.current = recognition
     listeningRef.current = true
-    recognition.lang = 'id-ID'
+    recognition.lang = lang
     // continuous keeps the session open until the speaker stops, so a whole
-    // sentence is captured instead of cutting off mid-phrase.
+    // sentence is captured instead of cutting off mid-phrase. Some Android
+    // builds ignore the flag and end after one phrase — onend still submits.
     recognition.continuous = true
     recognition.interimResults = true
 
@@ -386,6 +418,17 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       const hasText = !!(transcriptRef.current.final || transcriptRef.current.interim).trim()
       // 'aborted' right after stop() is not a failure — onend still submits.
       if (event.error === 'aborted' && hasText) return
+      // Locale rejected by the on-device recognizer: retry once with `id`
+      // instead of showing an error, so recording still works at all.
+      if (event.error === 'language-not-supported' && lang !== FALLBACK_LANG) {
+        handledRef.current = true
+        sessionRef.current += 1
+        recognitionRef.current = null
+        window.setTimeout(() => {
+          if (mountedRef.current) startRef.current(FALLBACK_LANG)
+        }, 150)
+        return
+      }
       handledRef.current = true
       setVoiceError(ERROR_MESSAGES[event.error] ?? 'Terjadi kesalahan. Coba lagi.')
       setStage('idle')
@@ -402,10 +445,25 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     try {
       recognition.start()
     } catch {
-      setVoiceError('Tidak bisa memulai mikrofon. Coba lagi.')
-      setStage('idle')
+      // Chrome throws if a previous session is still closing — retry once
+      // instead of dropping the tap, otherwise auto mode looks dead.
+      setTimeout(() => {
+        if (sessionRef.current !== session || handledRef.current) return
+        try {
+          recognition.start()
+        } catch {
+          handledRef.current = true
+          listeningRef.current = false
+          setVoiceError('Tidak bisa memulai mikrofon. Coba lagi.')
+          setStage('idle')
+        }
+      }, 250)
     }
   }, [clearSilenceTimer, stage, stopListening, submitTranscript])
+
+  useEffect(() => {
+    startRef.current = startListening
+  }, [startListening])
 
   // Manual stop: keep what was said and submit it (previously the transcript
   // was dropped, so tapping stop recorded nothing).
@@ -426,10 +484,16 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     }, 1200)
   }, [clearSilenceTimer, stopListening, submitTranscript])
 
-  // Cleanup on unmount
-  useEffect(() => () => {
-    mountedRef.current = false
-    stopListening()
+  // Cleanup on unmount. The setup must re-arm `mountedRef`, because React
+  // StrictMode runs setup → cleanup → setup in development and a ref that
+  // stays `false` would make every onend/submit bail out (mic records, saves
+  // nothing).
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      stopListening()
+    }
   }, [stopListening])
 
   // ── Review actions ─────────────────────────────────────────────────────────
@@ -670,7 +734,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       {stage !== 'review' && (
         <button
           type="button"
-          onClick={listening ? stopAndFinish : startListening}
+          onClick={() => (listening ? stopAndFinish() : startListening())}
           disabled={busy || !speechSupported}
           aria-label={listening ? 'Berhenti mendengarkan' : 'Mulai bicara'}
           className="fixed z-40 w-[72px] h-[72px] rounded-full flex items-center justify-center text-white
