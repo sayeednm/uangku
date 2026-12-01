@@ -1,11 +1,13 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import BackButton from '@/components/ui/BackButton'
 import CustomSelect from '@/components/ui/CustomSelect'
 import { formatCurrency } from '@/lib/utils/currency'
 import { quickSaveTransactionAction } from '@/lib/transaksi/actions'
+import { parseSpokenText } from '@/lib/suara/parseLocal'
 
 interface SuaraClientProps {
   accounts: { id: string; name: string; type: string }[]
@@ -103,6 +105,14 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
   const listeningRef = useRef(false)
+  // Transcript accumulated across interim/final events, so stopping the mic
+  // never throws away what was already said.
+  const transcriptRef = useRef({ final: '', interim: '' })
+  const handledRef = useRef(false)
+  const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Each recording session gets an id so late events from a previous session
+  // can never submit stale text into the current one.
+  const sessionRef = useRef(0)
 
   // Validate support + restore auto-save setting once on mount
   useEffect(() => {
@@ -181,6 +191,21 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
 
   // ── Parse pipeline ─────────────────────────────────────────────────────────
 
+  const showReview = useCallback((parsed: ParseResult) => {
+    const list = parsed.type === 'income' ? incomeCategories : expenseCategories
+    const catMatch = list.find(
+      c => c.name.trim().toLowerCase() === String(parsed.category ?? '').trim().toLowerCase()
+    )
+
+    setResult(parsed)
+    setTxType(parsed.type)
+    setAmount(parsed.amount > 0 ? String(parsed.amount) : '')
+    setDescription(parsed.description ?? '')
+    setDate(todayISO())
+    setCategoryId(catMatch?.id ?? list[0]?.id ?? '')
+    setStage('review')
+  }, [incomeCategories, expenseCategories])
+
   const runParse = useCallback(async (rawText: string) => {
     const text = rawText.trim()
     if (!text) {
@@ -193,6 +218,16 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     setVoiceError(null)
     setLastSaved(null)
     setStage('processing')
+
+    // Fast path — deterministic parse in the browser with no network call.
+    // Typical phrasing ("beli jajan 20 ribu") resolves in well under 1ms, so
+    // the save starts immediately instead of waiting for the AI.
+    const local = parseSpokenText(text)
+    if (local) {
+      if (autoSave) await autoSaveParsed(local)
+      else showReview(local)
+      return
+    }
 
     try {
       const controller = new AbortController()
@@ -243,18 +278,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
         return
       }
 
-      const list = parsed.type === 'income' ? incomeCategories : expenseCategories
-      const catMatch = list.find(
-        c => c.name.trim().toLowerCase() === String(parsed.category ?? '').trim().toLowerCase()
-      )
-
-      setResult(parsed)
-      setTxType(parsed.type)
-      setAmount(parsed.amount > 0 ? String(parsed.amount) : '')
-      setDescription(parsed.description ?? '')
-      setDate(todayISO())
-      setCategoryId(catMatch?.id ?? list[0]?.id ?? '')
-      setStage('review')
+      showReview(parsed)
     } catch (err) {
       setVoiceError(
         err instanceof DOMException && err.name === 'AbortError'
@@ -263,11 +287,21 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       )
       setStage('idle')
     }
-  }, [autoSave, autoSaveParsed, incomeCategories, expenseCategories])
+  }, [autoSave, autoSaveParsed, showReview])
 
   // ── Speech recognition ─────────────────────────────────────────────────────
 
+  const mountedRef = useRef(true)
+
+  const clearSilenceTimer = useCallback(() => {
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current)
+      silenceTimerRef.current = null
+    }
+  }, [])
+
   const stopListening = useCallback(() => {
+    clearSilenceTimer()
     listeningRef.current = false
     try {
       recognitionRef.current?.stop()
@@ -275,7 +309,22 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       // already stopped
     }
     recognitionRef.current = null
-  }, [])
+  }, [clearSilenceTimer])
+
+  // Submit whatever was captured so far. Guarded so one utterance is parsed
+  // once, whether it comes from onend or the manual-stop fallback.
+  const submitTranscript = useCallback((fallbackText?: string) => {
+    if (!mountedRef.current || handledRef.current) return
+    const text = (fallbackText || transcriptRef.current.final || transcriptRef.current.interim).trim()
+    if (!text) {
+      setStage('idle')
+      setVoiceError(prev => prev ?? 'Tidak ada suara terdeteksi. Coba bicara lagi.')
+      return
+    }
+    handledRef.current = true
+    setStage('processing')
+    void runParse(text)
+  }, [runParse])
 
   const startListening = useCallback(() => {
     if (stage === 'listening' || stage === 'processing' || stage === 'saving') return
@@ -290,16 +339,22 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     setVoiceError(null)
     setLastSaved(null)
     setTranscript('')
+    transcriptRef.current = { final: '', interim: '' }
+    handledRef.current = false
     setStage('listening')
 
+    const session = ++sessionRef.current
     const recognition = new Ctor!()
     recognitionRef.current = recognition
     listeningRef.current = true
     recognition.lang = 'id-ID'
-    recognition.continuous = false
+    // continuous keeps the session open until the speaker stops, so a whole
+    // sentence is captured instead of cutting off mid-phrase.
+    recognition.continuous = true
     recognition.interimResults = true
 
     recognition.onresult = (event: SpeechRecognitionEventLike) => {
+      if (sessionRef.current !== session) return
       let finalText = ''
       let interimText = ''
       for (let i = 0; i < event.results.length; i++) {
@@ -307,28 +362,41 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
         if (r.isFinal) finalText += r[0].transcript
         else interimText += r[0].transcript
       }
-      setTranscript((finalText || interimText).trim())
-      if (finalText.trim()) {
-        stopListening()
-        setStage('processing')
-        runParse(finalText)
+      transcriptRef.current = { final: finalText, interim: interimText }
+      const shown = (finalText || interimText).trim()
+      if (shown) setTranscript(shown)
+
+      // Auto-submit after the speaker goes quiet — tapping stop is optional.
+      clearSilenceTimer()
+      if (shown) {
+        silenceTimerRef.current = setTimeout(() => {
+          try {
+            recognitionRef.current?.stop()
+          } catch {
+            // already stopped
+          }
+        }, 1500)
       }
     }
 
     recognition.onerror = (event: { error: string }) => {
-      const msg = ERROR_MESSAGES[event.error] ?? 'Terjadi kesalahan. Coba lagi.'
-      setVoiceError(msg)
+      if (sessionRef.current !== session) return
+      clearSilenceTimer()
+      listeningRef.current = false
+      const hasText = !!(transcriptRef.current.final || transcriptRef.current.interim).trim()
+      // 'aborted' right after stop() is not a failure — onend still submits.
+      if (event.error === 'aborted' && hasText) return
+      handledRef.current = true
+      setVoiceError(ERROR_MESSAGES[event.error] ?? 'Terjadi kesalahan. Coba lagi.')
       setStage('idle')
     }
 
     recognition.onend = () => {
-      if (listeningRef.current) {
-        listeningRef.current = false
-        setStage('idle')
-        // Ended without a final transcript (silence / mic cut): say so
-        // instead of silently dropping back to idle.
-        setVoiceError(prev => prev ?? 'Tidak ada suara terdeteksi. Coba bicara lagi.')
-      }
+      if (sessionRef.current !== session) return
+      clearSilenceTimer()
+      listeningRef.current = false
+      recognitionRef.current = null
+      submitTranscript()
     }
 
     try {
@@ -337,10 +405,32 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       setVoiceError('Tidak bisa memulai mikrofon. Coba lagi.')
       setStage('idle')
     }
-  }, [runParse, stage, stopListening])
+  }, [clearSilenceTimer, stage, stopListening, submitTranscript])
+
+  // Manual stop: keep what was said and submit it (previously the transcript
+  // was dropped, so tapping stop recorded nothing).
+  const stopAndFinish = useCallback(() => {
+    const text = (transcriptRef.current.final || transcriptRef.current.interim).trim()
+    if (text) setStage('processing')
+    clearSilenceTimer()
+    try {
+      recognitionRef.current?.stop()
+    } catch {
+      // already stopped
+    }
+    // Safety net: some browsers never fire onend after stop().
+    setTimeout(() => {
+      if (!mountedRef.current || handledRef.current) return
+      stopListening()
+      submitTranscript(text)
+    }, 1200)
+  }, [clearSilenceTimer, stopListening, submitTranscript])
 
   // Cleanup on unmount
-  useEffect(() => () => stopListening(), [stopListening])
+  useEffect(() => () => {
+    mountedRef.current = false
+    stopListening()
+  }, [stopListening])
 
   // ── Review actions ─────────────────────────────────────────────────────────
 
@@ -456,7 +546,12 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
                   </p>
                 </div>
               </div>
-              <p className="text-[11px] text-gray-400 dark:text-white/40 mt-2">Tap mic saat siap untuk transaksi berikutnya.</p>
+              <div className="flex items-center justify-between mt-2">
+                <p className="text-[11px] text-gray-400 dark:text-white/40">Tap mic saat siap untuk transaksi berikutnya.</p>
+                <Link href="/transaksi" className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 underline underline-offset-2">
+                  Lihat transaksi
+                </Link>
+              </div>
             </div>
           )}
 
@@ -575,7 +670,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       {stage !== 'review' && (
         <button
           type="button"
-          onClick={listening ? stopListening : startListening}
+          onClick={listening ? stopAndFinish : startListening}
           disabled={busy || !speechSupported}
           aria-label={listening ? 'Berhenti mendengarkan' : 'Mulai bicara'}
           className="fixed z-40 w-[72px] h-[72px] rounded-full flex items-center justify-center text-white

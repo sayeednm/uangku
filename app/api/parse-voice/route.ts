@@ -2,6 +2,7 @@ import { createClient } from '@/lib/supabase/server'
 import { NextResponse, NextRequest } from 'next/server'
 import { GoogleGenerativeAI } from '@google/generative-ai'
 import { checkAiRateLimit } from '@/lib/utils/rateLimit'
+import { parseSpokenText } from '@/lib/suara/parseLocal'
 
 export const maxDuration = 60
 
@@ -19,16 +20,6 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
 
-  // Per-user cap on expensive Gemini calls (abuse protection)
-  if (!checkAiRateLimit(user.id).allowed) {
-    return NextResponse.json({ error: 'Terlalu sering. Tunggu sebentar lagi, ya.' }, { status: 429 })
-  }
-
-  const apiKey = process.env.GOOGLE_AI_API_KEY
-  if (!apiKey) {
-    return NextResponse.json({ error: 'AI tidak dikonfigurasi' }, { status: 500 })
-  }
-
   let text = ''
   try {
     const body = await request.json()
@@ -42,6 +33,25 @@ export async function POST(request: NextRequest) {
   }
   if (text.length > 500) {
     text = text.substring(0, 500)
+  }
+
+  // Fast path: everyday phrasing is fully deterministic. Answering here keeps
+  // the response under ~1ms and saves a Gemini call (and quota) for the rare
+  // sentences the local parser cannot resolve.
+  const local = parseSpokenText(text)
+  if (local) {
+    return NextResponse.json(local)
+  }
+
+  // Per-user cap on expensive Gemini calls (abuse protection) — only the AI
+  // path costs money, so the local fast path above is never throttled.
+  if (!checkAiRateLimit(user.id).allowed) {
+    return NextResponse.json({ error: 'Terlalu sering. Tunggu sebentar lagi, ya.' }, { status: 429 })
+  }
+
+  const apiKey = process.env.GOOGLE_AI_API_KEY
+  if (!apiKey) {
+    return NextResponse.json({ error: 'AI tidak dikonfigurasi' }, { status: 500 })
   }
 
   try {

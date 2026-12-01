@@ -1,7 +1,7 @@
 import { redirect } from 'next/navigation'
 import Link from 'next/link'
 import { Suspense } from 'react'
-import { createClient } from '@/lib/supabase/server'
+import { getSessionUser } from '@/lib/supabase/auth'
 import AppLayout from '@/components/layout/AppLayout'
 import ActionFeedback from '@/components/ui/ActionFeedback'
 import TransferContent from './TransferContent'
@@ -11,9 +11,8 @@ interface PageProps {
 }
 
 export default async function TransferPage({ searchParams }: PageProps) {
-  const supabase = await createClient()
-  const { data: { user }, error: authError } = await supabase.auth.getUser()
-  if (authError || !user) redirect('/login')
+  const user = await getSessionUser()
+  if (!user) redirect('/login')
 
   const params = await searchParams
 

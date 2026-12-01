@@ -1,13 +1,12 @@
 import { redirect } from 'next/navigation'
-import { createClient } from '@/lib/supabase/server'
+import { getSessionUser } from '@/lib/supabase/auth'
 import AppLayout from '@/components/layout/AppLayout'
 import ChangePasswordForm from '@/components/pengaturan/ChangePasswordForm'
 import DeleteAccountButton from '@/components/pengaturan/DeleteAccountButton'
 
 export default async function PengaturanPage() {
-  const supabase = await createClient()
-  const { data: { user }, error } = await supabase.auth.getUser()
-  if (error || !user) redirect('/login')
+  const user = await getSessionUser()
+  if (!user) redirect('/login')
 
   return (
     <AppLayout userEmail={user.email ?? ''}>

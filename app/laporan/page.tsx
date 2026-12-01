@@ -1,12 +1,11 @@
 import { redirect } from 'next/navigation'
-import { createClient } from '@/lib/supabase/server'
+import { getSessionUser } from '@/lib/supabase/auth'
 import AppLayout from '@/components/layout/AppLayout'
 import ReportClient from '@/components/laporan/ReportClient'
 
 export default async function LaporanPage() {
-  const supabase = await createClient()
-  const { data: { user }, error: authError } = await supabase.auth.getUser()
-  if (authError || !user) redirect('/login')
+  const user = await getSessionUser()
+  if (!user) redirect('/login')
 
   return (
     <AppLayout userEmail={user.email ?? ''}>

@@ -1,6 +1,6 @@
 import { redirect } from 'next/navigation'
 import Link from 'next/link'
-import { createClient } from '@/lib/supabase/server'
+import { getSessionUser } from '@/lib/supabase/auth'
 import AppLayout from '@/components/layout/AppLayout'
 
 const MENU_ITEMS = [
@@ -43,9 +43,8 @@ const MENU_ITEMS = [
 ]
 
 export default async function LainnyaPage() {
-  const supabase = await createClient()
-  const { data: { user }, error } = await supabase.auth.getUser()
-  if (error || !user) redirect('/login')
+  const user = await getSessionUser()
+  if (!user) redirect('/login')
 
   return (
     <AppLayout userEmail={user.email ?? ''}>

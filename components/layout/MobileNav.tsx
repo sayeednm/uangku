@@ -52,12 +52,26 @@ export default function MobileNav() {
   const router = useRouter()
   const [sheetOpen, setSheetOpen] = useState(false)
 
-  // Prefetch all nav routes on mount for instant navigation
+  // Prefetch the tab routes right away, then the secondary screens once the
+  // browser is idle — prefetching everything at once competes with the page's
+  // own data and makes the first paint slower.
   useEffect(() => {
     ALL_LINKS.forEach(link => router.prefetch(link.href))
-    router.prefetch('/notes/baru')
-    router.prefetch('/rekening')
-    router.prefetch('/transfer')
+
+    const prefetchSecondary = () => {
+      ;['/transaksi', '/rekening', '/transfer', '/scan', '/suara', '/kategori', '/profil', '/pengaturan', '/notes/baru']
+        .forEach(href => router.prefetch(href))
+    }
+
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+    }
+    if (typeof w.requestIdleCallback === 'function') {
+      w.requestIdleCallback(prefetchSecondary, { timeout: 2000 })
+    } else {
+      const timer = setTimeout(prefetchSecondary, 400)
+      return () => clearTimeout(timer)
+    }
   }, [router])
 
   const isActive = (href: string) => {

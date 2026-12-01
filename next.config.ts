@@ -6,11 +6,12 @@ const nextConfig: NextConfig = {
   },
   poweredByHeader: false,
   experimental: {
-    // Keep the router cache of dynamic (authed) pages for 30s so switching
-    // between features re-uses the already-fetched page instead of re-render
-    // on the server every tap. Server actions still revalidate their paths,
-    // so saved data never goes stale beyond the action's own refresh.
-    staleTimes: { dynamic: 60, static: 300 },
+    // Keep the router cache of dynamic (authed) pages for 5 minutes so
+    // switching between features re-uses the already-prefetched page instead
+    // of re-rendering on the server on every tap. Every mutation calls
+    // revalidatePath, which evicts the affected routes, so saved data does not
+    // go stale — only untouched pages stay cached.
+    staleTimes: { dynamic: 300, static: 300 },
   },
 }
 
