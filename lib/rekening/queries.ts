@@ -36,45 +36,39 @@ export async function getAccounts(): Promise<AccountWithBalance[]> {
 
   const ids = accounts.map(a => a.id)
 
-  const [incomeRes, expenseRes] = await Promise.all([
+  // Transactions + transfers in ONE parallel round (2 requests instead of 4).
+  // Both directions of a transfer come back in a single row, so one query
+  // covers incoming and outgoing amounts.
+  const [txRes, transfersRes] = await Promise.all([
     supabase
       .from('transactions')
-      .select('account_id, amount')
-      .in('account_id', ids)
-      .eq('type', 'income'),
+      .select('account_id, type, amount')
+      .in('account_id', ids),
     supabase
-      .from('transactions')
-      .select('account_id, amount')
-      .in('account_id', ids)
-      .eq('type', 'expense'),
+      .from('transfers')
+      .select('from_account_id, to_account_id, amount')
+      .or(`from_account_id.in.(${ids.join(',')}),to_account_id.in.(${ids.join(',')})`),
   ])
 
-  if (incomeRes.error) throw incomeRes.error
-  if (expenseRes.error) throw expenseRes.error
+  if (txRes.error) throw txRes.error
+  if (transfersRes.error) throw transfersRes.error
 
   const incomeMap = new Map<string, number>()
   const expenseMap = new Map<string, number>()
 
-  for (const r of incomeRes.data ?? []) {
-    incomeMap.set(r.account_id, (incomeMap.get(r.account_id) ?? 0) + r.amount)
-  }
-  for (const r of expenseRes.data ?? []) {
-    expenseMap.set(r.account_id, (expenseMap.get(r.account_id) ?? 0) + r.amount)
+  for (const r of txRes.data ?? []) {
+    if (r.type === 'income') {
+      incomeMap.set(r.account_id, (incomeMap.get(r.account_id) ?? 0) + r.amount)
+    } else {
+      expenseMap.set(r.account_id, (expenseMap.get(r.account_id) ?? 0) + r.amount)
+    }
   }
 
-  // ── Transfers ─────────────────────────────────────────────────────────────
   const transferOutMap = new Map<string, number>()
   const transferInMap  = new Map<string, number>()
 
-  const [tfOutRes, tfInRes] = await Promise.all([
-    supabase.from('transfers').select('from_account_id, amount').in('from_account_id', ids),
-    supabase.from('transfers').select('to_account_id, amount').in('to_account_id', ids),
-  ])
-
-  for (const t of tfOutRes.data ?? []) {
+  for (const t of transfersRes.data ?? []) {
     transferOutMap.set(t.from_account_id, (transferOutMap.get(t.from_account_id) ?? 0) + t.amount)
-  }
-  for (const t of tfInRes.data ?? []) {
     transferInMap.set(t.to_account_id, (transferInMap.get(t.to_account_id) ?? 0) + t.amount)
   }
 

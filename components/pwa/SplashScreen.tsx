@@ -7,8 +7,10 @@ export default function SplashScreen() {
   const [phase, setPhase] = useState<'show' | 'fadeout' | 'done'>('show')
 
   useEffect(() => {
-    const fadeTimer = setTimeout(() => setPhase('fadeout'), 1600)
-    const doneTimer = setTimeout(() => setPhase('done'), 2100)
+    // Shortened from 1.6s/2.1s — the overlay is pure perceived latency once
+    // the app has hydrated.
+    const fadeTimer = setTimeout(() => setPhase('fadeout'), 800)
+    const doneTimer = setTimeout(() => setPhase('done'), 1200)
     return () => { clearTimeout(fadeTimer); clearTimeout(doneTimer) }
   }, [])
 

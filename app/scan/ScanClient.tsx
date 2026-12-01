@@ -111,10 +111,23 @@ export default function ScanClient({ accounts, expenseCategories }: ScanClientPr
           return
         }
         streamRef.current = stream
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream
-          setCameraReady(true)
+        const video = videoRef.current
+        if (!video) {
+          stream.getTracks().forEach(t => t.stop())
+          return
         }
+        video.srcObject = stream
+        // iOS fires loadedmetadata lazily; mark ready only once a frame is
+        // actually available so the shutter cannot capture a blank frame.
+        const markReady = () => { if (!cancelled) setCameraReady(true) }
+        if (video.readyState >= 1) markReady()
+        else video.onloadedmetadata = markReady
+        video.play().catch(() => { /* autoplay may need the next tap */ })
+
+        // Camera can be taken over by another app or lose permission mid-use.
+        stream.getVideoTracks()[0]?.addEventListener('ended', () => {
+          if (!cancelled) setCameraError('Kamera terputus. Gunakan tombol galeri di bawah.')
+        })
       } catch {
         if (!cancelled) {
           setCameraError('Tidak bisa mengakses kamera. Gunakan tombol galeri di bawah.')
@@ -131,12 +144,14 @@ export default function ScanClient({ accounts, expenseCategories }: ScanClientPr
 
   // ── Scan pipeline ──────────────────────────────────────────────────────────
 
-  const runScan = useCallback(async (rawFile: File) => {
+  const runScan = useCallback(async (rawFile: File, precompressed = false) => {
     setScanError(null)
     setStage('scanning')
     stopCamera()
 
-    const file = await compressImage(rawFile)
+    // Camera captures are already downscaled in capture(); skipping the second
+    // decode/encode saves ~0.5–1s on mid-range phones.
+    const file = precompressed ? rawFile : await compressImage(rawFile)
     const url = URL.createObjectURL(file)
     setPreviewUrl(url)
 
@@ -157,19 +172,43 @@ export default function ScanClient({ accounts, expenseCategories }: ScanClientPr
       } finally {
         clearTimeout(timer)
       }
-      const data = await res.json()
 
-      if (!res.ok || data.error) {
-        setScanError(data.error ?? 'Gagal membaca struk')
+      // A gateway timeout / platform error can return HTML or an empty body,
+      // so parse defensively instead of letting res.json() throw.
+      const raw = await res.text()
+      let data: Record<string, unknown> = {}
+      try {
+        data = raw ? JSON.parse(raw) : {}
+      } catch {
+        data = {}
+      }
+
+      const message = typeof data.error === 'string' ? data.error : null
+      if (!res.ok || message) {
+        setScanError(
+          message ??
+            (res.status === 413
+              ? 'Foto terlalu besar. Coba foto lain.'
+              : res.status === 504 || res.status === 502
+                ? 'Server sedang sibuk. Coba lagi sebentar.'
+                : 'Gagal membaca struk. Coba foto yang lebih jelas.')
+        )
+        setStage('capture')
+        return
+      }
+
+      const scannedAmount = Math.round(Number(data.amount))
+      if (!Number.isFinite(scannedAmount) || scannedAmount <= 0) {
+        setScanError('Nominal tidak terbaca. Coba foto yang lebih jelas.')
         setStage('capture')
         return
       }
 
       // Populate review card
-      setResult(data)
-      setAmount(data.amount > 0 ? String(data.amount) : '')
-      setDescription(data.description ?? '')
-      setDate(data.date ?? todayISO())
+      setResult(data as unknown as ScanResult)
+      setAmount(String(scannedAmount))
+      setDescription(typeof data.description === 'string' ? data.description : '')
+      setDate(typeof data.date === 'string' ? data.date : todayISO())
       const match = expenseCategories.find(
         c => c.name.trim().toLowerCase() === String(data.category ?? '').trim().toLowerCase()
       )
@@ -193,15 +232,19 @@ export default function ScanClient({ accounts, expenseCategories }: ScanClientPr
     const canvas = canvasRef.current
     if (!video || !canvas || !video.videoWidth) return
 
-    canvas.width = video.videoWidth
-    canvas.height = video.videoHeight
-    canvas.getContext('2d')?.drawImage(video, 0, 0)
+    // Downscale while drawing, so the captured JPEG is upload-ready and never
+    // exceeds the same 1600px cap compressImage() would have applied.
+    const maxDim = 1600
+    const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight))
+    canvas.width = Math.round(video.videoWidth * scale)
+    canvas.height = Math.round(video.videoHeight * scale)
+    canvas.getContext('2d')?.drawImage(video, 0, 0, canvas.width, canvas.height)
 
     canvas.toBlob(blob => {
       if (!blob) return
       const file = new File([blob], 'struk.jpg', { type: 'image/jpeg' })
-      runScan(file)
-    }, 'image/jpeg', 0.92)
+      runScan(file, true)
+    }, 'image/jpeg', 0.85)
   }, [runScan])
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {

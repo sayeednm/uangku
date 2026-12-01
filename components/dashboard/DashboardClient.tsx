@@ -52,24 +52,26 @@ export default function DashboardClient({ initialData, initialPeriod }: Dashboar
       const supabase = createClient()
       const { start, end } = getPeriodRange(p)
 
-      const [txRes, catRes] = await Promise.all([
-        supabase.from('transactions').select('type, amount')
-          .gte('transaction_date', start).lte('transaction_date', end),
-        supabase.from('transactions').select('amount, category:categories(id,name,icon,color)')
-          .eq('type', 'expense').gte('transaction_date', start).lte('transaction_date', end),
-      ])
+      // One query drives both the income/expense summary and the category
+      // breakdown — the second (expense-only) query was pure overhead.
+      const txRes = await supabase
+        .from('transactions')
+        .select('type, amount, category:categories(id,name,icon,color)')
+        .gte('transaction_date', start)
+        .lte('transaction_date', end)
 
       if (txRes.error) throw txRes.error
 
       let income = 0, expense = 0
-      for (const r of txRes.data ?? []) {
-        if (r.type === 'income') income += r.amount
-        else expense += r.amount
-      }
 
       type CatShape = { id: string; name: string; icon: string | null; color: string | null }
       const catMap = new Map<string, { category_id: string; category_name: string; category_icon: string | null; category_color: string | null; total: number }>()
-      for (const row of catRes.data ?? []) {
+      for (const row of txRes.data ?? []) {
+        if (row.type === 'income') {
+          income += row.amount
+          continue
+        }
+        expense += row.amount
         const cat = row.category as unknown as CatShape | null
         if (!cat) continue
         const ex = catMap.get(cat.id)
@@ -111,19 +113,24 @@ export default function DashboardClient({ initialData, initialPeriod }: Dashboar
             try {
               const { start, end } = getPeriodRange(period)
               const supabase2 = createClient()
-              const [accRes, recentRes, periodRes] = await Promise.all([
-                supabase2.from('accounts').select('*').eq('is_archived', false).order('created_at', { ascending: true }),
-                supabase2.from('transactions').select('*, category:categories(id,name,icon,color,type), account:accounts(id,name,type)').order('transaction_date', { ascending: false }).order('created_at', { ascending: false }).limit(10),
-                supabase2.from('transactions').select('type, amount').gte('transaction_date', start).lte('transaction_date', end),
-              ])
+
+              // Accounts first (their ids scope the balance queries), then all
+              // remaining reads in one parallel round — 5 requests, not 6.
+              const accRes = await supabase2
+                .from('accounts')
+                .select('*')
+                .eq('is_archived', false)
+                .order('created_at', { ascending: true })
 
               if (!accRes.data) return
 
               const ids = accRes.data.map(a => a.id)
-              const [txRes, tfOutRes, tfInRes] = await Promise.all([
+              const [recentRes, periodRes, txRes, transfersRes] = await Promise.all([
+                supabase2.from('transactions').select('*, category:categories(id,name,icon,color,type), account:accounts(id,name,type)').order('transaction_date', { ascending: false }).order('created_at', { ascending: false }).limit(10),
+                supabase2.from('transactions').select('type, amount').gte('transaction_date', start).lte('transaction_date', end),
                 supabase2.from('transactions').select('account_id, type, amount').in('account_id', ids),
-                supabase2.from('transfers').select('from_account_id, amount').in('from_account_id', ids),
-                supabase2.from('transfers').select('to_account_id, amount').in('to_account_id', ids),
+                supabase2.from('transfers').select('from_account_id, to_account_id, amount')
+                  .or(`from_account_id.in.(${ids.join(',')}),to_account_id.in.(${ids.join(',')})`),
               ])
 
               const incMap = new Map<string, number>()
@@ -135,8 +142,10 @@ export default function DashboardClient({ initialData, initialPeriod }: Dashboar
                 if (t.type === 'income') incMap.set(t.account_id, (incMap.get(t.account_id) ?? 0) + t.amount)
                 else expMap.set(t.account_id, (expMap.get(t.account_id) ?? 0) + t.amount)
               }
-              for (const t of tfInRes.data ?? []) tfInMap.set(t.to_account_id, (tfInMap.get(t.to_account_id) ?? 0) + t.amount)
-              for (const t of tfOutRes.data ?? []) tfOutMap.set(t.from_account_id, (tfOutMap.get(t.from_account_id) ?? 0) + t.amount)
+              for (const t of transfersRes.data ?? []) {
+                tfInMap.set(t.to_account_id, (tfInMap.get(t.to_account_id) ?? 0) + t.amount)
+                tfOutMap.set(t.from_account_id, (tfOutMap.get(t.from_account_id) ?? 0) + t.amount)
+              }
 
               const accounts = accRes.data.map(a => ({
                 ...a,

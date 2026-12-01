@@ -51,8 +51,20 @@ export async function POST(request: NextRequest) {
     const mimeType = file.type || 'image/jpeg'
 
     // Call Gemini Vision
+    // gemini-3.6-flash is a thinking model: thought tokens count against
+    // maxOutputTokens and add seconds of latency. Disable thinking for this
+    // extraction task and force a JSON response so the answer is never
+    // truncated by MAX_TOKENS or wrapped in markdown fences.
     const genAI = new GoogleGenerativeAI(apiKey)
-    const model = genAI.getGenerativeModel({ model: 'gemini-3.6-flash' })
+    const model = genAI.getGenerativeModel({
+      model: 'gemini-3.6-flash',
+      generationConfig: {
+        temperature: 0,
+        maxOutputTokens: 1024,
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingBudget: 0 },
+      } as Parameters<typeof genAI.getGenerativeModel>[0]['generationConfig'],
+    })
 
     const prompt = `Kamu adalah asisten keuangan. Analisis foto struk/bukti pembayaran ini dan ekstrak informasi berikut dalam format JSON.
 
@@ -93,7 +105,7 @@ Fokus pada nominal TOTAL yang harus dibayar (bukan subtotal atau pajak terpisah)
         const transient = status === 503 || status === 429 || status === 500
         console.error(`[scan-receipt] attempt ${attempt}/${MAX_ATTEMPTS} failed:`, status ?? aiErr)
         if (!transient || attempt === MAX_ATTEMPTS) throw aiErr
-        await new Promise(r => setTimeout(r, attempt * 1500))
+        await new Promise(r => setTimeout(r, attempt * 700))
       }
     }
 
@@ -106,18 +118,29 @@ Fokus pada nominal TOTAL yang harus dibayar (bukan subtotal atau pajak terpisah)
 
     console.log('[scan-receipt] Gemini response:', responseText.substring(0, 200))
 
-    // Parse JSON response
-    let parsed
+    // Parse JSON response. responseMimeType should already guarantee JSON,
+    // but strip fences and fall back to the first {...} block so a stray
+    // sentence from the model doesn't turn a readable receipt into an error.
+    let parsed: Record<string, unknown>
     try {
-      // Remove markdown code blocks if present
       const cleaned = responseText.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim()
-      parsed = JSON.parse(cleaned)
+      try {
+        parsed = JSON.parse(cleaned)
+      } catch {
+        const start = cleaned.indexOf('{')
+        const end = cleaned.lastIndexOf('}')
+        if (start === -1 || end <= start) throw new Error('no json object')
+        parsed = JSON.parse(cleaned.slice(start, end + 1))
+      }
     } catch {
       return NextResponse.json({ error: 'Gagal membaca struk. Coba foto yang lebih jelas.' }, { status: 422 })
     }
 
     if (parsed.error) {
-      return NextResponse.json({ error: parsed.error }, { status: 422 })
+      return NextResponse.json(
+        { error: typeof parsed.error === 'string' ? parsed.error : 'Tidak dapat membaca struk' },
+        { status: 422 }
+      )
     }
 
     // Sanitize Gemini output before returning it to the form
