@@ -33,44 +33,27 @@ interface SavedRecord {
 
 type Stage = 'idle' | 'listening' | 'processing' | 'saving' | 'review'
 
-// Minimal typings for the Web Speech API (not in all TS DOM libs)
-interface SpeechRecognitionAlternative {
-  transcript: string
-}
-interface SpeechRecognitionResult {
-  isFinal: boolean
-  0: SpeechRecognitionAlternative
-}
-interface SpeechRecognitionEventLike {
-  results: { length: number; [i: number]: SpeechRecognitionResult }
-}
-interface SpeechRecognitionLike {
-  lang: string
-  continuous: boolean
-  interimResults: boolean
-  start(): void
-  stop(): void
-  onresult: ((event: SpeechRecognitionEventLike) => void) | null
-  onerror: ((event: { error: string }) => void) | null
-  onend: (() => void) | null
-}
-type SpeechRecognitionCtor = new () => SpeechRecognitionLike
+// Container/codec the browser can actually encode. Opus in WebM is the small,
+// fast default; Safari only offers MP4/AAC, so both are probed in order.
+const AUDIO_MIME_CANDIDATES = [
+  'audio/webm;codecs=opus',
+  'audio/webm',
+  'audio/mp4',
+  'audio/ogg;codecs=opus',
+]
 
-const ERROR_MESSAGES: Record<string, string> = {
-  'not-allowed': 'Izin mikrofon ditolak. Izinkan akses mikrofon di pengaturan browser lalu coba lagi.',
-  'service-not-allowed': 'Izin mikrofon ditolak. Izinkan akses mikrofon di pengaturan browser lalu coba lagi.',
-  'no-speech': 'Tidak ada suara terdeteksi. Bicara lebih dekat ke mikrofon lalu coba lagi.',
-  'audio-capture': 'Mikrofon tidak tersedia di perangkat ini. Coba ketik manual di bawah.',
-  network: 'Koneksi bermasalah. Periksa internet lalu coba lagi.',
-  'language-not-supported': 'Bahasa Indonesia belum didukung pengenal suara di perangkat ini. Coba ketik manual.',
-  'bad-grammar': 'Pengenal suara di perangkat ini bermasalah. Coba lagi.',
-  aborted: 'Dibatalkan.',
+function pickAudioMimeType(): string {
+  if (typeof MediaRecorder === 'undefined') return ''
+  if (typeof MediaRecorder.isTypeSupported !== 'function') return ''
+  return AUDIO_MIME_CANDIDATES.find(type => MediaRecorder.isTypeSupported(type)) ?? ''
 }
 
-// Android/Chrome speech services vary: id-ID is the right locale, but some
-// builds only register the generic `id`. The first failure triggers a retry.
-const PRIMARY_LANG = 'id-ID'
-const FALLBACK_LANG = 'id'
+// Recording limits: hard cap so a forgotten session never keeps the mic open,
+// and the quiet window that ends an utterance without tapping stop.
+const MAX_RECORD_MS = 20_000
+const SILENCE_MS = 1600
+// RMS above this counts as speech (0..1, ~ -34 dBFS).
+const SPEECH_RMS = 0.02
 
 const AUTOSAVE_KEY = 'suara-autosave'
 
@@ -85,7 +68,9 @@ const todayISO = () => {
 export default function SuaraClient({ accounts, incomeCategories, expenseCategories }: SuaraClientProps) {
   const router = useRouter()
 
-  const [speechSupported, setSpeechSupported] = useState(true)
+  const [micSupported, setMicSupported] = useState(true)
+  // Live input level (0..1) driving the equalizer while recording.
+  const [level, setLevel] = useState(0)
   const [stage, setStage] = useState<Stage>('idle')
   const [transcript, setTranscript] = useState('')
   const [voiceError, setVoiceError] = useState<string | null>(null)
@@ -110,24 +95,23 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
 
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
-  const listeningRef = useRef(false)
-  // Transcript accumulated across interim/final events, so stopping the mic
-  // never throws away what was already said.
-  const transcriptRef = useRef({ final: '', interim: '' })
-  const handledRef = useRef(false)
+  const recorderRef = useRef<MediaRecorder | null>(null)
+  const streamRef = useRef<MediaStream | null>(null)
+  const chunksRef = useRef<Blob[]>([])
+  const audioCtxRef = useRef<AudioContext | null>(null)
+  const levelFrameRef = useRef<number | null>(null)
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // Each recording session gets an id so late events from a previous session
-  // can never submit stale text into the current one.
+  const maxTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Each recording session gets an id so a late stop/callback from a previous
+  // session can never submit stale audio into the current one.
   const sessionRef = useRef(0)
 
   // Validate support + restore auto-save setting once on mount
   useEffect(() => {
-    const w = window as unknown as {
-      SpeechRecognition?: SpeechRecognitionCtor
-      webkitSpeechRecognition?: SpeechRecognitionCtor
-    }
-    setSpeechSupported(!!(w.SpeechRecognition ?? w.webkitSpeechRecognition))
+    const w = window as unknown as { MediaRecorder?: typeof MediaRecorder }
+    setMicSupported(
+      !!w.MediaRecorder && !!navigator.mediaDevices?.getUserMedia && window.isSecureContext
+    )
     // Only an explicit '0' keeps review mode; first visit starts in auto-save
     setAutoSave(localStorage.getItem(AUTOSAVE_KEY) !== '0')
   }, [])
@@ -296,205 +280,318 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     }
   }, [autoSave, autoSaveParsed, showReview])
 
-  // ── Speech recognition ─────────────────────────────────────────────────────
+  // ── Microphone capture (real audio) ────────────────────────────────────────
+  //
+  // The Web Speech API is not dependable: on plenty of Android Chrome builds and
+  // in-app browsers `SpeechRecognition` exists but never emits a result, which is
+  // why the mic looked dead. Real audio capture through getUserMedia +
+  // MediaRecorder works wherever the microphone works at all, and the server
+  // transcribes the clip (see /api/transcribe).
 
   const mountedRef = useRef(true)
-  // Latest startListening, so the locale-retry path can re-enter it without
-  // adding a circular dependency to the callback.
-  const startRef = useRef<(lang?: string) => void>(() => {})
 
   const clearSilenceTimer = useCallback(() => {
     if (silenceTimerRef.current) {
       clearTimeout(silenceTimerRef.current)
       silenceTimerRef.current = null
     }
+    if (maxTimerRef.current) {
+      clearTimeout(maxTimerRef.current)
+      maxTimerRef.current = null
+    }
   }, [])
 
-  const stopListening = useCallback(() => {
+  // Release the microphone, animation frames and audio graph. Safe twice.
+  const releaseAudio = useCallback(() => {
     clearSilenceTimer()
-    listeningRef.current = false
-    try {
-      recognitionRef.current?.stop()
-    } catch {
-      // already stopped
+    if (levelFrameRef.current !== null) {
+      cancelAnimationFrame(levelFrameRef.current)
+      levelFrameRef.current = null
     }
-    recognitionRef.current = null
+    streamRef.current?.getTracks().forEach(track => {
+      try {
+        track.stop()
+      } catch {
+        // already stopped
+      }
+    })
+    streamRef.current = null
+    const ctx = audioCtxRef.current
+    audioCtxRef.current = null
+    if (ctx && ctx.state !== 'closed') {
+      void ctx.close().catch(() => {})
+    }
+    setLevel(0)
   }, [clearSilenceTimer])
 
-  // Submit whatever was captured so far. Guarded so one utterance is parsed
-  // once, whether it comes from onend or the manual-stop fallback.
-  const submitTranscript = useCallback((fallbackText?: string) => {
-    if (!mountedRef.current || handledRef.current) return
-    const text = (fallbackText || transcriptRef.current.final || transcriptRef.current.interim).trim()
-    if (!text) {
+  // Upload the clip, read the transcript back, then run the normal
+  // parse → auto-save pipeline on it.
+  const transcribeAndSave = useCallback(async (blob: Blob, mimeType: string) => {
+    if (!mountedRef.current) return
+    if (blob.size < 1000) {
       setStage('idle')
-      setVoiceError(prev => prev ?? 'Tidak ada suara terdeteksi. Coba bicara lagi.')
+      setVoiceError('Tidak ada suara yang terekam. Dekatkan mikrofon lalu bicara lagi.')
       return
     }
-    handledRef.current = true
+
     setStage('processing')
-    void runParse(text)
+    setVoiceError(null)
+
+    try {
+      const ext = mimeType.includes('mp4') || mimeType.includes('aac')
+        ? 'm4a'
+        : mimeType.includes('ogg')
+          ? 'ogg'
+          : 'webm'
+      const form = new FormData()
+      form.append('audio', blob, `rekaman.${ext}`)
+
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 45_000)
+      let res: Response
+      try {
+        res = await fetch('/api/transcribe', {
+          method: 'POST',
+          body: form,
+          signal: controller.signal,
+        })
+      } finally {
+        clearTimeout(timer)
+      }
+
+      const raw = await res.text()
+      let data: Record<string, unknown> = {}
+      try {
+        data = raw ? JSON.parse(raw) : {}
+      } catch {
+        data = {}
+      }
+
+      if (!mountedRef.current) return
+
+      if (!res.ok) {
+        setVoiceError(
+          typeof data.error === 'string'
+            ? data.error
+            : 'Gagal mengenali suara. Coba lagi atau ketik manual di bawah.'
+        )
+        setStage('idle')
+        return
+      }
+
+      const text = typeof data.text === 'string' ? data.text.trim() : ''
+      if (!text) {
+        setVoiceError('Suara tidak terbaca. Coba bicara lebih jelas lalu ulangi.')
+        setStage('idle')
+        return
+      }
+
+      setTranscript(text)
+      await runParse(text)
+    } catch (err) {
+      if (!mountedRef.current) return
+      setVoiceError(
+        err instanceof DOMException && err.name === 'AbortError'
+          ? 'Transkripsi terlalu lama. Periksa koneksi lalu coba lagi.'
+          : 'Gagal mengirim rekaman. Periksa koneksi lalu coba lagi.'
+      )
+      setStage('idle')
+    }
   }, [runParse])
 
-  const startListening = useCallback((lang: string = PRIMARY_LANG) => {
-    if (stage === 'listening' || stage === 'processing' || stage === 'saving') return
-
-    const w = window as unknown as {
-      SpeechRecognition?: SpeechRecognitionCtor
-      webkitSpeechRecognition?: SpeechRecognitionCtor
+  // Stop the recorder; `onstop` assembles the blob and uploads it.
+  const stopRecording = useCallback(() => {
+    clearSilenceTimer()
+    const recorder = recorderRef.current
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop()
+      } catch {
+        // already stopping
+      }
+      return
     }
-    const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition
+    // Nothing was recording — make sure the mic is released.
+    releaseAudio()
+    setStage(prev => (prev === 'listening' ? 'idle' : prev))
+  }, [clearSilenceTimer, releaseAudio])
 
-    if (!Ctor) {
-      setVoiceError('Browser ini belum mendukung rekam suara. Ketik manual di bawah.')
-      setStage('idle')
+  // Live input level + silence detection, straight from the mic stream.
+  const startLevelMonitor = useCallback((stream: MediaStream, session: number) => {
+    const Ctx =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!Ctx) return
+
+    let ctx: AudioContext
+    try {
+      ctx = new Ctx()
+    } catch {
+      return
+    }
+    audioCtxRef.current = ctx
+    if (ctx.state === 'suspended') void ctx.resume().catch(() => {})
+
+    const analyser = ctx.createAnalyser()
+    analyser.fftSize = 512
+    try {
+      ctx.createMediaStreamSource(stream).connect(analyser)
+    } catch {
+      void ctx.close().catch(() => {})
+      audioCtxRef.current = null
       return
     }
 
-    // Browsers only expose the microphone on HTTPS (or localhost). Opening the
-    // app over plain http on a LAN IP silently blocks every start() call.
+    const data = new Uint8Array(analyser.fftSize)
+    let spokenAt = 0
+    let lastLoudAt = 0
+
+    const tick = () => {
+      if (sessionRef.current !== session) return
+
+      analyser.getByteTimeDomainData(data)
+      let sum = 0
+      for (let i = 0; i < data.length; i++) {
+        const v = (data[i] - 128) / 128
+        sum += v * v
+      }
+      const rms = Math.sqrt(sum / data.length)
+      const next = Math.min(1, rms * 6)
+      setLevel(prev => (Math.abs(next - prev) < 0.05 ? prev : next))
+
+      const now = performance.now()
+      if (rms > SPEECH_RMS) {
+        if (!spokenAt) spokenAt = now
+        lastLoudAt = now
+      } else if (spokenAt && now - lastLoudAt > SILENCE_MS) {
+        // Speaker paused — send what we have, no tap required.
+        stopRecording()
+        return
+      }
+
+      levelFrameRef.current = requestAnimationFrame(tick)
+    }
+    levelFrameRef.current = requestAnimationFrame(tick)
+  }, [stopRecording])
+
+  const startListening = useCallback(async () => {
+    if (stage === 'listening' || stage === 'processing' || stage === 'saving') return
+
+    // Browsers only expose the microphone on HTTPS (or localhost). Over plain
+    // http on a LAN IP every capture request is blocked.
     if (!window.isSecureContext) {
       setVoiceError('Mikrofon hanya bisa dipakai lewat HTTPS atau localhost. Buka lewat alamat https.')
       setStage('idle')
       return
     }
-
-    stopListening()
-    setVoiceError(null)
-    setLastSaved(null)
-    setTranscript('')
-    transcriptRef.current = { final: '', interim: '' }
-    handledRef.current = false
-    setStage('listening')
-
-    const session = ++sessionRef.current
-    let recognition: SpeechRecognitionLike
-    try {
-      recognition = new Ctor()
-    } catch {
-      setVoiceError('Tidak bisa memulai mikrofon. Coba lagi.')
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setVoiceError('Browser ini belum mendukung rekam suara. Ketik manual di bawah.')
       setStage('idle')
       return
     }
-    recognitionRef.current = recognition
-    listeningRef.current = true
-    recognition.lang = lang
-    // continuous keeps the session open until the speaker stops, so a whole
-    // sentence is captured instead of cutting off mid-phrase. Some Android
-    // builds ignore the flag and end after one phrase — onend still submits.
-    recognition.continuous = true
-    recognition.interimResults = true
 
-    recognition.onresult = (event: SpeechRecognitionEventLike) => {
+    // Always start from a clean slate: a leftover stream keeps the mic busy and
+    // getUserMedia can hang or return a dead track.
+    releaseAudio()
+    const session = ++sessionRef.current
+    setVoiceError(null)
+    setLastSaved(null)
+    setTranscript('')
+    setStage('listening')
+
+    let stream: MediaStream
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      })
+    } catch (err) {
       if (sessionRef.current !== session) return
-      let finalText = ''
-      let interimText = ''
-      for (let i = 0; i < event.results.length; i++) {
-        const r = event.results[i]
-        if (r.isFinal) finalText += r[0].transcript
-        else interimText += r[0].transcript
-      }
-      transcriptRef.current = { final: finalText, interim: interimText }
-      const shown = (finalText || interimText).trim()
-      if (shown) setTranscript(shown)
-
-      // Auto-submit after the speaker goes quiet — tapping stop is optional.
-      clearSilenceTimer()
-      if (shown) {
-        silenceTimerRef.current = setTimeout(() => {
-          try {
-            recognitionRef.current?.stop()
-          } catch {
-            // already stopped
-          }
-        }, 1500)
-      }
-    }
-
-    recognition.onerror = (event: { error: string }) => {
-      if (sessionRef.current !== session) return
-      clearSilenceTimer()
-      listeningRef.current = false
-      const hasText = !!(transcriptRef.current.final || transcriptRef.current.interim).trim()
-      // 'aborted' right after stop() is not a failure — onend still submits.
-      if (event.error === 'aborted' && hasText) return
-      // Locale rejected by the on-device recognizer: retry once with `id`
-      // instead of showing an error, so recording still works at all.
-      if (event.error === 'language-not-supported' && lang !== FALLBACK_LANG) {
-        handledRef.current = true
-        sessionRef.current += 1
-        recognitionRef.current = null
-        window.setTimeout(() => {
-          if (mountedRef.current) startRef.current(FALLBACK_LANG)
-        }, 150)
-        return
-      }
-      handledRef.current = true
-      setVoiceError(ERROR_MESSAGES[event.error] ?? 'Terjadi kesalahan. Coba lagi.')
+      const name = err instanceof DOMException ? err.name : ''
+      setVoiceError(
+        name === 'NotAllowedError' || name === 'SecurityError'
+          ? 'Izin mikrofon ditolak. Izinkan akses mikrofon di pengaturan browser lalu coba lagi.'
+          : name === 'NotFoundError' || name === 'OverconstrainedError'
+            ? 'Mikrofon tidak ditemukan di perangkat ini. Coba ketik manual di bawah.'
+            : 'Tidak bisa membuka mikrofon. Tutup aplikasi lain yang memakainya lalu coba lagi.'
+      )
       setStage('idle')
+      return
     }
 
-    recognition.onend = () => {
+    // Session cancelled (navigation / another tap) while permission was open.
+    if (sessionRef.current !== session || !mountedRef.current) {
+      stream.getTracks().forEach(track => track.stop())
+      return
+    }
+    streamRef.current = stream
+
+    const mimeType = pickAudioMimeType()
+    let recorder: MediaRecorder
+    try {
+      recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream)
+    } catch {
+      stream.getTracks().forEach(track => track.stop())
+      streamRef.current = null
+      setVoiceError('Tidak bisa merekam di perangkat ini. Coba ketik manual di bawah.')
+      setStage('idle')
+      return
+    }
+
+    recorderRef.current = recorder
+    chunksRef.current = []
+    recorder.ondataavailable = event => {
+      if (event.data && event.data.size > 0) chunksRef.current.push(event.data)
+    }
+    recorder.onstop = () => {
+      const type = recorder.mimeType || mimeType || 'audio/webm'
+      const blob = new Blob(chunksRef.current, { type })
+      chunksRef.current = []
+      recorderRef.current = null
+      releaseAudio()
       if (sessionRef.current !== session) return
-      clearSilenceTimer()
-      listeningRef.current = false
-      recognitionRef.current = null
-      submitTranscript()
+      void transcribeAndSave(blob, type)
     }
 
     try {
-      recognition.start()
+      // Timeslice keeps chunks flowing, so a long recording is never one blob.
+      recorder.start(200)
     } catch {
-      // Chrome throws if a previous session is still closing — retry once
-      // instead of dropping the tap, otherwise auto mode looks dead.
-      setTimeout(() => {
-        if (sessionRef.current !== session || handledRef.current) return
-        try {
-          recognition.start()
-        } catch {
-          handledRef.current = true
-          listeningRef.current = false
-          setVoiceError('Tidak bisa memulai mikrofon. Coba lagi.')
-          setStage('idle')
-        }
-      }, 250)
+      stream.getTracks().forEach(track => track.stop())
+      streamRef.current = null
+      recorderRef.current = null
+      setVoiceError('Tidak bisa memulai perekaman. Coba lagi.')
+      setStage('idle')
+      return
     }
-  }, [clearSilenceTimer, stage, stopListening, submitTranscript])
 
-  useEffect(() => {
-    startRef.current = startListening
-  }, [startListening])
+    startLevelMonitor(stream, session)
 
-  // Manual stop: keep what was said and submit it (previously the transcript
-  // was dropped, so tapping stop recorded nothing).
-  const stopAndFinish = useCallback(() => {
-    const text = (transcriptRef.current.final || transcriptRef.current.interim).trim()
-    if (text) setStage('processing')
-    clearSilenceTimer()
-    try {
-      recognitionRef.current?.stop()
-    } catch {
-      // already stopped
-    }
-    // Safety net: some browsers never fire onend after stop().
-    setTimeout(() => {
-      if (!mountedRef.current || handledRef.current) return
-      stopListening()
-      submitTranscript(text)
-    }, 1200)
-  }, [clearSilenceTimer, stopListening, submitTranscript])
+    // Hard cap so a forgotten recording never keeps the mic open.
+    maxTimerRef.current = setTimeout(() => {
+      if (sessionRef.current === session) stopRecording()
+    }, MAX_RECORD_MS)
+  }, [releaseAudio, stage, startLevelMonitor, stopRecording, transcribeAndSave])
 
-  // Cleanup on unmount. The setup must re-arm `mountedRef`, because React
-  // StrictMode runs setup → cleanup → setup in development and a ref that
-  // stays `false` would make every onend/submit bail out (mic records, saves
-  // nothing).
+  // Cleanup on unmount. The setup re-arms `mountedRef`, because React
+  // StrictMode runs setup → cleanup → setup in development and a ref stuck at
+  // `false` would make every submit bail out.
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      stopListening()
+      sessionRef.current += 1
+      const recorder = recorderRef.current
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop()
+        } catch {
+          // already stopping
+        }
+      }
+      recorderRef.current = null
+      releaseAudio()
     }
-  }, [stopListening])
+  }, [releaseAudio])
 
   // ── Review actions ─────────────────────────────────────────────────────────
 
@@ -542,7 +639,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
 
   const listening = stage === 'listening'
   const busy = stage === 'processing' || stage === 'saving'
-  const autoSaveIsOn = autoSave && speechSupported
+  const autoSaveIsOn = autoSave && micSupported
 
   return (
     <div className="min-h-screen bg-[#F0F4FF] dark:bg-[#0A0C14] text-gray-900 dark:text-white">
@@ -623,23 +720,24 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
           <div className="rounded-3xl bg-white dark:bg-white/[0.04] border border-gray-200/60 dark:border-white/[0.08] px-6 py-8 shadow-sm">
             {listening && (
               <div className="flex flex-col items-center animate-fade-in">
-                {/* Equalizer — active recording */}
+                {/* Equalizer — driven by the real mic level, so it is obvious
+                    that audio is actually being captured */}
                 <div className="flex items-center gap-1.5 h-10" aria-hidden="true">
-                  {[0.9, 0.4, 1.3, 0.7, 1.6, 0.6, 1.2, 0.8, 0.5].map((d, i) => (
+                  {[1, 0.55, 0.85, 0.7, 1, 0.6, 0.9, 0.5, 0.75].map((weight, i) => (
                     <span
                       key={i}
-                      className="w-1.5 rounded-full h-10"
+                      className="w-1.5 rounded-full h-10 transition-transform duration-75"
                       style={{
                         background: 'linear-gradient(180deg, #fca5a5, #ef4444)',
                         transformOrigin: 'center',
-                        animation: `voiceBar 0.9s ease-in-out ${d}s infinite`,
+                        transform: `scaleY(${0.15 + level * weight * 0.85})`,
                       }}
                     />
                   ))}
                 </div>
                 <p className="mt-4 text-sm font-semibold">Mendengarkan…</p>
                 <p className="mt-1 text-xs text-gray-400 dark:text-white/45 min-h-[2.5rem] px-2 text-center">
-                  {transcript || 'Silakan bicara…'}
+                  Bicara sekarang — berhenti sendiri saat kamu diam sebentar.
                 </p>
               </div>
             )}
@@ -657,11 +755,17 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
                   ))}
                 </div>
                 <p className="mt-4 text-sm font-semibold">
-                  {stage === 'saving' ? 'Menyimpan…' : 'Menganalisis dengan AI…'}
+                  {stage === 'saving'
+                    ? 'Menyimpan…'
+                    : transcript
+                      ? 'Menganalisis…'
+                      : 'Mengenali suara…'}
                 </p>
-                <p className="mt-1 text-xs text-gray-400 dark:text-white/45 truncate max-w-full">
-                  &ldquo;{transcript}&rdquo;
-                </p>
+                {transcript && (
+                  <p className="mt-1 text-xs text-gray-400 dark:text-white/45 truncate max-w-full">
+                    &ldquo;{transcript}&rdquo;
+                  </p>
+                )}
               </div>
             )}
 
@@ -673,10 +777,12 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
                   </svg>
                 </div>
                 <p className="mt-4 text-sm font-semibold">
-                  {speechSupported ? 'Tap tombol mic, lalu bicara' : 'Mikrofon tidak didukung browser ini'}
+                  {micSupported ? 'Tap tombol mic, lalu bicara' : 'Mikrofon tidak didukung browser ini'}
                 </p>
                 <p className="mt-1 text-xs text-gray-400 dark:text-white/45 text-center">
-                  {speechSupported ? 'Bisa secepat lisanmu bergerak' : 'Tetap bisa kok, ketik manual di bawah'}
+                  {micSupported
+                    ? 'Bicara biasa saja — Langsung Tercatat'
+                    : 'Tetap bisa kok, ketik manual di bawah'}
                 </p>
               </div>
             )}
@@ -734,8 +840,8 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       {stage !== 'review' && (
         <button
           type="button"
-          onClick={() => (listening ? stopAndFinish() : startListening())}
-          disabled={busy || !speechSupported}
+          onClick={() => (listening ? stopRecording() : void startListening())}
+          disabled={busy || !micSupported}
           aria-label={listening ? 'Berhenti mendengarkan' : 'Mulai bicara'}
           className="fixed z-40 w-[72px] h-[72px] rounded-full flex items-center justify-center text-white
             transition-all duration-200 active:scale-90 disabled:opacity-40"

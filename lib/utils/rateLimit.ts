@@ -61,3 +61,14 @@ function createLimiter(opts: { windowMs: number; max: number }) {
 export function checkAiRateLimit(identifier: string): { allowed: boolean; remaining: number } {
   return aiLimiter(identifier)
 }
+
+// Voice transcription is one call per spoken sentence, so a higher ceiling
+// keeps normal capture-and-go usage far away from the limit.
+const transcribeLimiter = createLimiter({
+  windowMs: 10 * 60 * 1000, // 10 minutes
+  max: 60,
+})
+
+export function checkTranscribeRateLimit(identifier: string): { allowed: boolean; remaining: number } {
+  return transcribeLimiter(identifier)
+}
