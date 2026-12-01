@@ -51,9 +51,102 @@ function pickAudioMimeType(): string {
 // Recording limits: hard cap so a forgotten session never keeps the mic open,
 // and the quiet window that ends an utterance without tapping stop.
 const MAX_RECORD_MS = 20_000
-const SILENCE_MS = 1600
+const SILENCE_MS = 1200
 // RMS above this counts as speech (0..1, ~ -34 dBFS).
 const SPEECH_RMS = 0.02
+
+// Gemini accepts WAV/MP3/AAC/OGG but not the WebM/Opus container Chrome
+// records, so each clip is decoded and re-encoded as 16 kHz mono WAV before it
+// is uploaded. Recognition then no longer depends on the browser's codec.
+const WAV_SAMPLE_RATE = 16_000
+
+function downmixToMono(buffer: AudioBuffer): Float32Array {
+  const channels = buffer.numberOfChannels
+  if (channels <= 1) return buffer.getChannelData(0)
+  const length = buffer.length
+  const out = new Float32Array(length)
+  for (let c = 0; c < channels; c++) {
+    const data = buffer.getChannelData(c)
+    for (let i = 0; i < length; i++) out[i] += data[i] / channels
+  }
+  return out
+}
+
+function encodeWav(samples: Float32Array, sampleRate: number): Blob {
+  const headerSize = 44
+  const bytes = new ArrayBuffer(headerSize + samples.length * 2)
+  const view = new DataView(bytes)
+  const writeText = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i))
+  }
+
+  writeText(0, 'RIFF')
+  view.setUint32(4, 36 + samples.length * 2, true)
+  writeText(8, 'WAVE')
+  writeText(12, 'fmt ')
+  view.setUint32(16, 16, true)
+  view.setUint16(20, 1, true) // PCM
+  view.setUint16(22, 1, true) // mono
+  view.setUint32(24, sampleRate, true)
+  view.setUint32(28, sampleRate * 2, true)
+  view.setUint16(32, 2, true)
+  view.setUint16(34, 16, true)
+  writeText(36, 'data')
+  view.setUint32(40, samples.length * 2, true)
+
+  let offset = headerSize
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]))
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true)
+    offset += 2
+  }
+
+  return new Blob([view], { type: 'audio/wav' })
+}
+
+async function convertToWav(blob: Blob): Promise<Blob | null> {
+  const AudioCtxCtor =
+    window.AudioContext ??
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+  if (!AudioCtxCtor) return null
+
+  let decoded: AudioBuffer | null = null
+  try {
+    const ctx = new AudioCtxCtor()
+    try {
+      decoded = await ctx.decodeAudioData(await blob.arrayBuffer())
+    } finally {
+      void ctx.close().catch(() => {})
+    }
+  } catch {
+    return null
+  }
+  if (!decoded || decoded.length === 0) return null
+
+  // Render through an OfflineAudioContext so the browser also resamples to
+  // 16 kHz mono; the server never has to guess the clip's format.
+  const OfflineCtor =
+    window.OfflineAudioContext ??
+    (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+      .webkitOfflineAudioContext
+  if (OfflineCtor) {
+    try {
+      const frames = Math.max(1, Math.round(decoded.duration * WAV_SAMPLE_RATE))
+      const offline = new OfflineCtor(1, frames, WAV_SAMPLE_RATE)
+      const source = offline.createBufferSource()
+      source.buffer = decoded
+      source.connect(offline.destination)
+      source.start(0)
+      const rendered = await offline.startRendering()
+      const mono = rendered.getChannelData(0)
+      if (mono.length > 0) return encodeWav(mono, WAV_SAMPLE_RATE)
+    } catch {
+      // fall through to the raw-rate downmix below
+    }
+  }
+
+  return encodeWav(downmixToMono(decoded), decoded.sampleRate)
+}
 
 const AUTOSAVE_KEY = 'suara-autosave'
 
@@ -357,13 +450,18 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     setErrorDetail(null)
 
     try {
+      // Upload WAV whenever the browser can decode its own recording. If it
+      // cannot, the original container is sent untouched and the route still
+      // accepts it — no capture is ever dropped over a format conversion.
+      const wav = await convertToWav(blob)
       const ext = mimeType.includes('mp4') || mimeType.includes('aac')
         ? 'm4a'
         : mimeType.includes('ogg')
           ? 'ogg'
           : 'webm'
+      const upload = wav ?? blob
       const form = new FormData()
-      form.append('audio', blob, `rekaman.${ext}`)
+      form.append('audio', upload, wav ? 'rekaman.wav' : `rekaman.${ext}`)
 
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), 45_000)
@@ -394,7 +492,11 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
             ? data.error
             : 'Gagal mengenali suara. Coba lagi atau ketik manual di bawah.'
         )
-        setErrorDetail(`HTTP ${res.status}`)
+        setErrorDetail(
+          typeof data.detail === 'string' && data.detail
+            ? `HTTP ${res.status} · ${data.detail}`
+            : `HTTP ${res.status}`
+        )
         setStage('idle')
         return
       }
