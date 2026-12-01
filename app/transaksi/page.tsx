@@ -6,7 +6,6 @@ import AppLayout from '@/components/layout/AppLayout'
 import ActionFeedback from '@/components/ui/ActionFeedback'
 import ExportButton from '@/components/transaksi/ExportButton'
 import TransaksiContent from './TransaksiContent'
-import PageSkeleton from '@/components/ui/PageSkeleton'
 
 export default async function TransaksiPage() {
   const supabase = await createClient()
@@ -34,7 +33,7 @@ export default async function TransaksiPage() {
         <Suspense fallback={null}><ActionFeedback /></Suspense>
 
         {/* Fetch all once, filter client-side = instant response */}
-        <Suspense fallback={<PageSkeleton />}>
+        <Suspense fallback={null}>
           <TransaksiContent />
         </Suspense>
       </div>

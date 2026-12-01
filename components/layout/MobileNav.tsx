@@ -1,6 +1,6 @@
 'use client'
 
-import Link from 'next/link'
+import Link, { useLinkStatus } from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import { useState, useEffect } from 'react'
 import AddActionSheet from './AddActionSheet'
@@ -32,6 +32,20 @@ const RIGHT_LINKS = [
 ]
 
 const ALL_LINKS = [...LEFT_LINKS, ...RIGHT_LINKS]
+
+// Thin dot under the tab that is still loading — instant feedback while the
+// prefetched page is being committed, with no full-page skeleton.
+function NavPending() {
+  const { pending } = useLinkStatus()
+  return (
+    <span
+      aria-hidden="true"
+      className={`absolute -bottom-1 left-1/2 -translate-x-1/2 h-[3px] w-3 rounded-full bg-current transition-opacity duration-150 ${
+        pending ? 'opacity-100 animate-pulse' : 'opacity-0'
+      }`}
+    />
+  )
+}
 
 export default function MobileNav() {
   const pathname = usePathname()
@@ -79,7 +93,7 @@ export default function MobileNav() {
               className={linkClass(active)}
               aria-current={active ? 'page' : undefined}
             >
-              <div className={`flex items-center justify-center w-10 h-6 rounded-full transition-all duration-200 ${
+              <div className={`relative flex items-center justify-center w-10 h-6 rounded-full transition-all duration-200 ${
                 active ? 'bg-[#1d6af5]/10 dark:bg-[#1d6af5]/15' : ''
               }`}>
                 <svg className={`transition-all duration-200 ${active ? 'w-[22px] h-[22px]' : 'w-5 h-5'}`}
@@ -87,6 +101,7 @@ export default function MobileNav() {
                   strokeWidth={active ? 2.25 : 1.75} aria-hidden="true">
                   <path strokeLinecap="round" strokeLinejoin="round" d={link.icon} />
                 </svg>
+                <NavPending />
               </div>
               <span className="text-[10px] font-semibold">{link.label}</span>
             </Link>
@@ -122,7 +137,7 @@ export default function MobileNav() {
               className={linkClass(active)}
               aria-current={active ? 'page' : undefined}
             >
-              <div className={`flex items-center justify-center w-10 h-6 rounded-full transition-all duration-200 ${
+              <div className={`relative flex items-center justify-center w-10 h-6 rounded-full transition-all duration-200 ${
                 active ? 'bg-[#1d6af5]/10 dark:bg-[#1d6af5]/15' : ''
               }`}>
                 <svg className={`transition-all duration-200 ${active ? 'w-[22px] h-[22px]' : 'w-5 h-5'}`}
@@ -130,6 +145,7 @@ export default function MobileNav() {
                   strokeWidth={active ? 2.25 : 1.75} aria-hidden="true">
                   <path strokeLinecap="round" strokeLinejoin="round" d={link.icon} />
                 </svg>
+                <NavPending />
               </div>
               <span className="text-[10px] font-semibold">{link.label}</span>
             </Link>

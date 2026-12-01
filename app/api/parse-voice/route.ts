@@ -57,6 +57,7 @@ export async function POST(request: NextRequest) {
       generationConfig: {
         temperature: 0,
         maxOutputTokens: 2048,
+        responseMimeType: 'application/json',
         thinkingConfig: { thinkingBudget: 0 },
       } as Parameters<typeof genAI.getGenerativeModel>[0]['generationConfig'],
     })
@@ -84,21 +85,33 @@ Kalimat: "${text}"`
         const transient = status === 503 || status === 429 || status === 500
         console.error(`[parse-voice] attempt ${attempt}/2 failed:`, status ?? aiErr)
         if (!transient || attempt === 2) throw aiErr
-        await new Promise(r => setTimeout(r, 1200))
+        await new Promise(r => setTimeout(r, 700))
       }
     }
     const responseText = result!.response.text().trim()
 
-    let parsed
+    // responseMimeType should already guarantee JSON; still fall back to the
+    // first {...} block so one stray word doesn't turn a valid parse into 422.
+    let parsed: Record<string, unknown>
     try {
       const cleaned = responseText.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim()
-      parsed = JSON.parse(cleaned)
+      try {
+        parsed = JSON.parse(cleaned)
+      } catch {
+        const start = cleaned.indexOf('{')
+        const end = cleaned.lastIndexOf('}')
+        if (start === -1 || end <= start) throw new Error('no json object')
+        parsed = JSON.parse(cleaned.slice(start, end + 1))
+      }
     } catch {
       return NextResponse.json({ error: 'Gagal membaca kalimat. Coba ucapkan lagi.' }, { status: 422 })
     }
 
     if (parsed.error) {
-      return NextResponse.json({ error: parsed.error }, { status: 422 })
+      return NextResponse.json(
+        { error: typeof parsed.error === 'string' ? parsed.error : 'Tidak dapat membaca kalimat' },
+        { status: 422 }
+      )
     }
 
     const amount = Math.round(Number(parsed.amount))
@@ -117,7 +130,8 @@ Kalimat: "${text}"`
     const requested = typeof parsed.category === 'string' ? parsed.category.trim() : ''
     const category = VALID_CATEGORIES.find(c => c.toLowerCase() === requested.toLowerCase()) ?? 'Lainnya'
 
-    const type = VALID_TYPES.includes(parsed.type) ? parsed.type : 'expense'
+    const requestedType = typeof parsed.type === 'string' ? parsed.type : ''
+    const type = VALID_TYPES.includes(requestedType) ? (requestedType as 'income' | 'expense') : 'expense'
 
     return NextResponse.json({
       type,

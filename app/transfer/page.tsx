@@ -5,7 +5,6 @@ import { createClient } from '@/lib/supabase/server'
 import AppLayout from '@/components/layout/AppLayout'
 import ActionFeedback from '@/components/ui/ActionFeedback'
 import TransferContent from './TransferContent'
-import PageSkeleton from '@/components/ui/PageSkeleton'
 
 interface PageProps {
   searchParams: Promise<{ page?: string }>
@@ -33,7 +32,7 @@ export default async function TransferPage({ searchParams }: PageProps) {
 
         <Suspense fallback={null}><ActionFeedback /></Suspense>
 
-        <Suspense fallback={<PageSkeleton />}>
+        <Suspense fallback={null}>
           <TransferContent page={parseInt(params.page ?? '1', 10)} />
         </Suspense>
       </div>

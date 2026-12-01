@@ -63,13 +63,6 @@ const ERROR_MESSAGES: Record<string, string> = {
   aborted: 'Dibatalkan.',
 }
 
-const EXAMPLES = [
-  { text: 'beli jajan 20 ribu', label: 'Jajan 20rb' },
-  { text: 'kena kopi 35 ribu', label: 'Kopi 35rb' },
-  { text: 'isi bensin 25 k', label: 'Bensin 25k' },
-  { text: 'dapat gaji 3 juta', label: 'Gaji 3jt' },
-]
-
 const AUTOSAVE_KEY = 'suara-autosave'
 
 const todayISO = () => {
@@ -191,7 +184,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
   const runParse = useCallback(async (rawText: string) => {
     const text = rawText.trim()
     if (!text) {
-      setVoiceError('Kalimat masih kosong. Ucapkan atau ketik dulu, misal: "beli jajan 20 ribu".')
+      setVoiceError('Kalimat masih kosong. Ucapkan atau ketik dulu.')
       setStage('idle')
       return
     }
@@ -215,15 +208,35 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       } finally {
         clearTimeout(timer)
       }
-      const data = await res.json()
+      // Gateway/platform errors can answer with HTML or an empty body, so
+      // parse defensively rather than letting res.json() throw.
+      const raw = await res.text()
+      let data: Record<string, unknown> = {}
+      try {
+        data = raw ? JSON.parse(raw) : {}
+      } catch {
+        data = {}
+      }
 
-      if (!res.ok || data.error) {
-        setVoiceError(data.error ?? 'Gagal membaca kalimat')
+      const message = typeof data.error === 'string' ? data.error : null
+      if (!res.ok || message) {
+        setVoiceError(
+          message ??
+            (res.status === 504 || res.status === 502
+              ? 'Server sedang sibuk. Coba lagi sebentar.'
+              : 'Gagal membaca kalimat. Coba ucapkan lagi.')
+        )
         setStage('idle')
         return
       }
 
-      const parsed: ParseResult = data
+      const parsed = data as unknown as ParseResult
+      if (!Number.isFinite(Number(parsed.amount)) || Number(parsed.amount) <= 0) {
+        setVoiceError('Nominal tidak terdeteksi. Coba sebutkan nominalnya jelas.')
+        setStage('idle')
+        return
+      }
+      parsed.amount = Math.round(Number(parsed.amount))
 
       if (autoSave) {
         await autoSaveParsed(parsed)
@@ -312,6 +325,9 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       if (listeningRef.current) {
         listeningRef.current = false
         setStage('idle')
+        // Ended without a final transcript (silence / mic cut): say so
+        // instead of silently dropping back to idle.
+        setVoiceError(prev => prev ?? 'Tidak ada suara terdeteksi. Coba bicara lagi.')
       }
     }
 
@@ -464,7 +480,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
                 </div>
                 <p className="mt-4 text-sm font-semibold">Mendengarkan…</p>
                 <p className="mt-1 text-xs text-gray-400 dark:text-white/45 min-h-[2.5rem] px-2 text-center">
-                  {transcript || 'Bilang aja, misal "beli jajan 20 ribu"'}
+                  {transcript || 'Silakan bicara…'}
                 </p>
               </div>
             )}
@@ -523,31 +539,10 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
             </div>
           )}
 
-          {/* Idle extras: example chips + manual input */}
+          {/* Idle extra: manual input */}
           {(stage === 'idle' || listening) && (
             <div className="mt-8 stagger">
-              <p className="text-[11px] font-semibold text-gray-400 dark:text-white/40 uppercase tracking-wider mb-2.5 text-center">
-                Contoh kalimat
-              </p>
-              <div className="flex flex-wrap justify-center gap-2">
-                {EXAMPLES.map(ex => (
-                  <button
-                    key={ex.text}
-                    type="button"
-                    onClick={() => { if (!busy) { setManualText(ex.text); runParse(ex.text) } }}
-                    disabled={busy}
-                    className="px-3.5 py-2 rounded-full text-xs font-medium
-                      bg-gray-100 text-gray-700 border border-gray-200
-                      dark:bg-white/[0.06] dark:text-white/80 dark:border-white/[0.08]
-                      hover:bg-gray-200 dark:hover:bg-white/[0.12]
-                      active:scale-95 transition-all disabled:opacity-40"
-                  >
-                    {ex.label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="mt-5 rounded-2xl bg-white dark:bg-white/[0.04] border border-gray-200/60 dark:border-white/[0.08] p-4">
+              <div className="rounded-2xl bg-white dark:bg-white/[0.04] border border-gray-200/60 dark:border-white/[0.08] p-4">
                 <label htmlFor="suara-manual" className="block text-[11px] font-semibold text-gray-400 dark:text-white/40 uppercase tracking-wider mb-2">
                   Atau ketik manual
                 </label>
@@ -558,7 +553,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
                     value={manualText}
                     onChange={e => setManualText(e.target.value)}
                     onKeyDown={e => { if (e.key === 'Enter' && manualText.trim() && !busy) runParse(manualText) }}
-                    placeholder="beli jajan 20 ribu"
+                    placeholder="Ketik transaksi…"
                     className="input flex-1 min-w-0"
                   />
                   <button

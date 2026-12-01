@@ -5,7 +5,6 @@ import { createClient } from '@/lib/supabase/server'
 import AppLayout from '@/components/layout/AppLayout'
 import ActionFeedback from '@/components/ui/ActionFeedback'
 import RekeningContent from './RekeningContent'
-import PageSkeleton from '@/components/ui/PageSkeleton'
 
 export default async function RekeningPage() {
   const supabase = await createClient()
@@ -28,7 +27,7 @@ export default async function RekeningPage() {
         </div>
 
         {/* Data streamed separately — page renders immediately */}
-        <Suspense fallback={<PageSkeleton />}>
+        <Suspense fallback={null}>
           <RekeningContent />
         </Suspense>
 

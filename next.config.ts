@@ -10,7 +10,7 @@ const nextConfig: NextConfig = {
     // between features re-uses the already-fetched page instead of re-render
     // on the server every tap. Server actions still revalidate their paths,
     // so saved data never goes stale beyond the action's own refresh.
-    staleTimes: { dynamic: 30, static: 180 },
+    staleTimes: { dynamic: 60, static: 300 },
   },
 }
 
