@@ -104,6 +104,25 @@ function encodeWav(samples: Float32Array, sampleRate: number): Blob {
   return new Blob([view], { type: 'audio/wav' })
 }
 
+// If the browser stalls while decoding/rendering (seen on some mobile
+// browsers), do not leave the page on "Mengenali suara…" forever: give the
+// conversion a deadline and upload the original clip instead.
+const CONVERT_TIMEOUT_MS = 8_000
+
+async function convertToWavWithTimeout(blob: Blob): Promise<Blob | null> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    return await Promise.race([
+      convertToWav(blob),
+      new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), CONVERT_TIMEOUT_MS)
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 async function convertToWav(blob: Blob): Promise<Blob | null> {
   const AudioCtxCtor =
     window.AudioContext ??
@@ -453,7 +472,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       // Upload WAV whenever the browser can decode its own recording. If it
       // cannot, the original container is sent untouched and the route still
       // accepts it — no capture is ever dropped over a format conversion.
-      const wav = await convertToWav(blob)
+      const wav = await convertToWavWithTimeout(blob)
       const ext = mimeType.includes('mp4') || mimeType.includes('aac')
         ? 'm4a'
         : mimeType.includes('ogg')

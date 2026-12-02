@@ -9,6 +9,11 @@ export const maxDuration = 60
 // phone recording and is rejected before it reaches the AI.
 const MAX_BYTES = 6 * 1024 * 1024
 
+// Hard budget per Gemini attempt. Without it a hung upstream request (seen as
+// 503 "high demand" that never settles) kept the page on "Mengenali suara…"
+// for the whole client timeout instead of failing over to the backup model.
+const MODEL_TIMEOUT_MS = 10_000
+
 const ALLOWED_MIME = new Set([
   'audio/webm',
   'audio/ogg',
@@ -101,38 +106,55 @@ export async function POST(request: NextRequest) {
     // upstream 503 "high demand" (one call hung for over three minutes), so the
     // page sat on "Mengenali suara…" until it timed out.
     // gemini-3.1-flash-lite is the backup when the transcribe model is full.
-    const MODELS = ['gemini-3.5-transcribe', 'gemini-3.1-flash-lite']
+    // Alternate primary and backup so a stalled primary costs one 10s window
+    // before the backup gets its turn, not two. Worst case 3 × 10s, still
+    // inside the client's 45s timeout.
+    const ATTEMPTS = ['gemini-3.5-transcribe', 'gemini-3.1-flash-lite', 'gemini-3.5-transcribe']
     let transcript = ''
     let answered = false
     let lastErr: unknown = null
 
-    for (const modelName of MODELS) {
+    for (let attempt = 0; attempt < ATTEMPTS.length; attempt++) {
+      const modelName = ATTEMPTS[attempt]
       const model = genAI.getGenerativeModel({
         model: modelName,
         // No JSON mode here: gemini-3.5-transcribe rejects it outright.
         generationConfig: { temperature: 0, maxOutputTokens: 512 },
       })
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-          const result = await model.generateContent([
+      // Bound every attempt so a stalled request becomes a timeout we can
+      // retry or fail over from, rather than an open-ended wait.
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), MODEL_TIMEOUT_MS)
+      const startedAt = Date.now()
+      try {
+        const result = await model.generateContent(
+          [
             { text: prompt },
             { inlineData: { mimeType, data: base64 } },
-          ])
-          transcript = cleanTranscript(result.response.text())
-          answered = true
-          break
-        } catch (aiErr) {
-          lastErr = aiErr
-          const status = (aiErr as { status?: number })?.status
-          const transient = status === 503 || status === 429 || status === 500
-          console.error(`[transcribe] ${modelName} attempt ${attempt}/2 failed:`, status ?? aiErr)
-          if (!transient) break
-          await new Promise(r => setTimeout(r, 400 * attempt))
-        }
+          ],
+          { signal: controller.signal }
+        )
+        transcript = cleanTranscript(result.response.text())
+        answered = true
+        break
+      } catch (aiErr) {
+        lastErr = aiErr
+        const status = (aiErr as { status?: number })?.status
+        const timedOut = controller.signal.aborted
+        const retryable =
+          timedOut || status === undefined || status === 404 || status === 503 || status === 429 || status === 500
+        console.error(
+          `[transcribe] ${modelName} attempt ${attempt + 1}/${ATTEMPTS.length} failed after ${Date.now() - startedAt}ms:`,
+          timedOut ? 'timeout' : status ?? aiErr
+        )
+        // A malformed clip will be rejected by every model, so retrying it is
+        // pointless; a missing model, a stalled request or a server hiccup may
+        // still succeed on the next attempt.
+        if (status === 400 || status === 422 || !retryable) break
+        await new Promise(r => setTimeout(r, 300))
+      } finally {
+        clearTimeout(timer)
       }
-      // A model that answered (even with empty text) is the end of the line:
-      // another model would just repeat the same "nothing to hear" answer.
-      if (answered) break
     }
 
     if (!answered) {
