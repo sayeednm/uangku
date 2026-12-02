@@ -49,11 +49,16 @@ function pickAudioMimeType(): string {
 }
 
 // Recording limits: hard cap so a forgotten session never keeps the mic open,
-// and the quiet window that ends an utterance without tapping stop.
+// and the quiet window that ends an utterance without tapping stop. The window
+// is short on purpose: the clip is uploaded the moment the sentence ends, so
+// a pause feels like "done" instead of a wait.
 const MAX_RECORD_MS = 20_000
-const SILENCE_MS = 1200
-// RMS above this counts as speech (0..1, ~ -34 dBFS).
-const SPEECH_RMS = 0.02
+const SILENCE_MS = 650
+// Speech trigger (0..1 RMS). The floor catches a quiet phone mic; the floor is
+// then raised automatically when the room itself is noisy.
+const SPEECH_RMS_FLOOR = 0.012
+// A blip (cough, tap) must not end the utterance before any word landed.
+const MIN_SPEECH_MS = 200
 
 // Gemini accepts WAV/MP3/AAC/OGG but not the WebM/Opus container Chrome
 // records, so each clip is decoded and re-encoded as 16 kHz mono WAV before it
@@ -70,6 +75,33 @@ function downmixToMono(buffer: AudioBuffer): Float32Array {
     for (let i = 0; i < length; i++) out[i] += data[i] / channels
   }
   return out
+}
+
+// Dead air at the head and tail is useless to the transcription model — it only
+// makes the clip longer, and a shorter clip comes back sooner. Returns the
+// spoken span (plus a short pad so the first/last syllable is not clipped).
+function speechBounds(samples: Float32Array, sampleRate: number) {
+  let peak = 0
+  for (let i = 0; i < samples.length; i++) {
+    const a = Math.abs(samples[i])
+    if (a > peak) peak = a
+  }
+  const threshold = Math.max(0.008, peak * 0.06)
+  const frame = Math.max(1, Math.round(sampleRate * 0.02))
+  let first = -1
+  let last = -1
+  for (let start = 0; start < samples.length; start += frame) {
+    const end = Math.min(samples.length, start + frame)
+    let sum = 0
+    for (let i = start; i < end; i++) sum += samples[i] * samples[i]
+    if (Math.sqrt(sum / (end - start)) > threshold) {
+      if (first < 0) first = start
+      last = end
+    }
+  }
+  if (first < 0) return null
+  const pad = Math.round(sampleRate * 0.15)
+  return { start: Math.max(0, first - pad), end: Math.min(samples.length, last + pad) }
 }
 
 function encodeWav(samples: Float32Array, sampleRate: number): Blob {
@@ -142,6 +174,15 @@ async function convertToWav(blob: Blob): Promise<Blob | null> {
   }
   if (!decoded || decoded.length === 0) return null
 
+  // Keep only the spoken part of the clip.
+  const mono = downmixToMono(decoded)
+  const bounds = speechBounds(mono, decoded.sampleRate)
+  const offset = bounds ? bounds.start / decoded.sampleRate : 0
+  const length = bounds
+    ? (bounds.end - bounds.start) / decoded.sampleRate
+    : decoded.duration
+  if (length <= 0) return null
+
   // Render through an OfflineAudioContext so the browser also resamples to
   // 16 kHz mono; the server never has to guess the clip's format.
   const OfflineCtor =
@@ -150,21 +191,24 @@ async function convertToWav(blob: Blob): Promise<Blob | null> {
       .webkitOfflineAudioContext
   if (OfflineCtor) {
     try {
-      const frames = Math.max(1, Math.round(decoded.duration * WAV_SAMPLE_RATE))
+      const frames = Math.max(1, Math.round(length * WAV_SAMPLE_RATE))
       const offline = new OfflineCtor(1, frames, WAV_SAMPLE_RATE)
       const source = offline.createBufferSource()
       source.buffer = decoded
       source.connect(offline.destination)
-      source.start(0)
+      source.start(0, offset, length)
       const rendered = await offline.startRendering()
-      const mono = rendered.getChannelData(0)
-      if (mono.length > 0) return encodeWav(mono, WAV_SAMPLE_RATE)
+      const spoken = rendered.getChannelData(0)
+      if (spoken.length > 0) return encodeWav(spoken, WAV_SAMPLE_RATE)
     } catch {
       // fall through to the raw-rate downmix below
     }
   }
 
-  return encodeWav(downmixToMono(decoded), decoded.sampleRate)
+  return encodeWav(
+    bounds ? mono.subarray(bounds.start, bounds.end) : mono,
+    decoded.sampleRate
+  )
 }
 
 const AUTOSAVE_KEY = 'suara-autosave'
@@ -589,6 +633,8 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     const data = new Uint8Array(analyser.fftSize)
     let spokenAt = 0
     let lastLoudAt = 0
+    // Room noise, learned while nobody speaks so the trigger fits the device.
+    let noiseFloor = 0.003
 
     const tick = () => {
       if (sessionRef.current !== session) return
@@ -604,19 +650,42 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       setLevel(prev => (Math.abs(next - prev) < 0.05 ? prev : next))
 
       const now = performance.now()
-      if (rms > SPEECH_RMS) {
+      if (rms > Math.max(SPEECH_RMS_FLOOR, noiseFloor * 2.5)) {
         if (!spokenAt) spokenAt = now
         lastLoudAt = now
-      } else if (spokenAt && now - lastLoudAt > SILENCE_MS) {
-        // Speaker paused — send what we have, no tap required.
-        stopRecording()
-        return
+      } else {
+        noiseFloor = Math.min(0.02, noiseFloor * 0.92 + rms * 0.08)
+        if (
+          spokenAt &&
+          now - spokenAt > MIN_SPEECH_MS &&
+          now - lastLoudAt > SILENCE_MS
+        ) {
+          // Speaker paused — send what we have, no tap required.
+          stopRecording()
+          return
+        }
       }
 
       levelFrameRef.current = requestAnimationFrame(tick)
     }
     levelFrameRef.current = requestAnimationFrame(tick)
   }, [stopRecording])
+
+  // A serverless function pays a cold start on the first call after idle, and
+  // that second lands right inside the "Mengenali suara…" wait. Ping the route
+  // (it answers 400 before doing any work) the moment the mic is tapped, so the
+  // real upload reaches an already-running function.
+  const warmTranscribe = useCallback(() => {
+    try {
+      void fetch('/api/transcribe', {
+        method: 'POST',
+        body: new FormData(),
+        keepalive: true,
+      }).catch(() => {})
+    } catch {
+      // warm-up is best effort
+    }
+  }, [])
 
   const startListening = useCallback(async () => {
     const current = stageRef.current
@@ -644,6 +713,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     // Always start from a clean slate: a leftover stream keeps the mic busy and
     // getUserMedia can hang or return a dead track.
     releaseAudio()
+    warmTranscribe()
     const session = ++sessionRef.current
     setVoiceError(null)
     setErrorDetail(null)
@@ -728,7 +798,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
     maxTimerRef.current = setTimeout(() => {
       if (sessionRef.current === session) stopRecording()
     }, MAX_RECORD_MS)
-  }, [releaseAudio, setStage, startLevelMonitor, stopRecording, transcribeAndSave])
+  }, [releaseAudio, setStage, startLevelMonitor, stopRecording, transcribeAndSave, warmTranscribe])
 
   // Cleanup on unmount. The setup re-arms `mountedRef`, because React
   // StrictMode runs setup → cleanup → setup in development and a ref stuck at
