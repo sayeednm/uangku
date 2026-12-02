@@ -86,7 +86,7 @@ function speechBounds(samples: Float32Array, sampleRate: number) {
     const a = Math.abs(samples[i])
     if (a > peak) peak = a
   }
-  const threshold = Math.max(0.008, peak * 0.06)
+  const threshold = Math.max(0.006, peak * 0.03)
   const frame = Math.max(1, Math.round(sampleRate * 0.02))
   let first = -1
   let last = -1
@@ -101,7 +101,11 @@ function speechBounds(samples: Float32Array, sampleRate: number) {
   }
   if (first < 0) return null
   const pad = Math.round(sampleRate * 0.15)
-  return { start: Math.max(0, first - pad), end: Math.min(samples.length, last + pad) }
+  const start = Math.max(0, first - pad)
+  const end = Math.min(samples.length, last + pad)
+  // Never hand the model a sliver: a bad guess here would cut the sentence.
+  if (end - start < sampleRate * 0.4) return null
+  return { start, end }
 }
 
 function encodeWav(samples: Float32Array, sampleRate: number): Blob {
@@ -355,6 +359,29 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
 
   // ── Parse pipeline ─────────────────────────────────────────────────────────
 
+  // Auto-save could not build a record from what was heard (no nominal, or the
+  // AI could not parse the sentence). Dead-ending on an error meant the user
+  // had to speak again from scratch, so fall back to the form with the spoken
+  // text already in it and only the missing bit left to fill.
+  const fallbackToReview = useCallback((spoken: string, message: string) => {
+    const list = expenseCategories
+    setResult({
+      type: 'expense',
+      amount: 0,
+      description: spoken.slice(0, 200),
+      category: list[0]?.name ?? '',
+      confidence: 0,
+    })
+    setTxType('expense')
+    setAmount('')
+    setDescription(spoken.slice(0, 200))
+    setDate(todayISO())
+    setCategoryId(list[0]?.id ?? '')
+    setTranscript(spoken)
+    setSaveError(message)
+    setStage('review')
+  }, [expenseCategories, setStage])
+
   const showReview = useCallback((parsed: ParseResult) => {
     const list = parsed.type === 'income' ? incomeCategories : expenseCategories
     const catMatch = list.find(
@@ -420,20 +447,27 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
 
       const message = typeof data.error === 'string' ? data.error : null
       if (!res.ok || message) {
-        setVoiceError(
+        const reason =
           message ??
-            (res.status === 504 || res.status === 502
-              ? 'Server sedang sibuk. Coba lagi sebentar.'
-              : 'Gagal membaca kalimat. Coba ucapkan lagi.')
-        )
-        setStage('idle')
+          (res.status === 504 || res.status === 502
+            ? 'Server sedang sibuk. Coba lagi sebentar.'
+            : 'Gagal membaca kalimat. Coba ucapkan lagi.')
+        if (autoSave) fallbackToReview(text, `${reason} Isi nominalnya manual ya.`)
+        else {
+          setVoiceError(reason)
+          setStage('idle')
+        }
         return
       }
 
       const parsed = data as unknown as ParseResult
       if (!Number.isFinite(Number(parsed.amount)) || Number(parsed.amount) <= 0) {
-        setVoiceError('Nominal tidak terdeteksi. Coba sebutkan nominalnya jelas.')
-        setStage('idle')
+        const reason = 'Nominal tidak terdeteksi. Coba sebutkan nominalnya jelas.'
+        if (autoSave) fallbackToReview(text, 'Nominal belum terbaca — tulis nominalnya di sini ya.')
+        else {
+          setVoiceError(reason)
+          setStage('idle')
+        }
         return
       }
       parsed.amount = Math.round(Number(parsed.amount))
@@ -452,7 +486,7 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
       )
       setStage('idle')
     }
-  }, [autoSave, autoSaveParsed, showReview, setStage])
+  }, [autoSave, autoSaveParsed, fallbackToReview, showReview, setStage])
 
   // ── Microphone capture (real audio) ────────────────────────────────────────
   //
@@ -522,29 +556,38 @@ export default function SuaraClient({ accounts, incomeCategories, expenseCategor
         : mimeType.includes('ogg')
           ? 'ogg'
           : 'webm'
-      const upload = wav ?? blob
-      const form = new FormData()
-      form.append('audio', upload, wav ? 'rekaman.wav' : `rekaman.${ext}`)
 
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 45_000)
-      let res: Response
-      try {
-        res = await fetch('/api/transcribe', {
-          method: 'POST',
-          body: form,
-          signal: controller.signal,
-        })
-      } finally {
-        clearTimeout(timer)
+      const send = async (upload: Blob, filename: string) => {
+        const form = new FormData()
+        form.append('audio', upload, filename)
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), 45_000)
+        try {
+          const response = await fetch('/api/transcribe', {
+            method: 'POST',
+            body: form,
+            signal: controller.signal,
+          })
+          const text = await response.text()
+          let body: Record<string, unknown> = {}
+          try {
+            body = text ? JSON.parse(text) : {}
+          } catch {
+            body = {}
+          }
+          return { res: response, data: body }
+        } finally {
+          clearTimeout(timer)
+        }
       }
 
-      const raw = await res.text()
-      let data: Record<string, unknown> = {}
-      try {
-        data = raw ? JSON.parse(raw) : {}
-      } catch {
-        data = {}
+      let { res, data } = await send(wav ?? blob, wav ? 'rekaman.wav' : `rekaman.${ext}`)
+
+      // A clip the model could not read is often the re-encoded one (a bad
+      // trim, an awkward container). The raw recording is the ground truth, so
+      // give it one chance before telling the user their voice was lost.
+      if (wav && (res.status === 422 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504)) {
+        ;({ res, data } = await send(blob, `rekaman.${ext}`))
       }
 
       if (!mountedRef.current) return
